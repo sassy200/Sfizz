@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.18)
+project(SfzAUDeps C CXX)
+set(CMAKE_CXX_STANDARD 17)
+foreach(opt JACK LV2 VST SHARED TESTS RENDER DEMOS BENCHMARKS DEVTOOLS)
+  set(SFIZZ_${opt} OFF CACHE BOOL "" FORCE)
+endforeach()
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+add_subdirectory(sfizz)
