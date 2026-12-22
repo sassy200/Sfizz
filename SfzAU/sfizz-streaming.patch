@@ -1,0 +1,255 @@
+diff --git a/src/sfizz/Config.h b/src/sfizz/Config.h
+index 80c17ac6..a8dad865 100644
+--- a/src/sfizz/Config.h
++++ b/src/sfizz/Config.h
+@@ -39,7 +39,7 @@ namespace config {
+     constexpr size_t maxLogTextSize { 200 };
+     constexpr size_t maxChannels { 32 };
+     constexpr int numBackgroundThreads { 4 };
+-    constexpr unsigned fileClearingPeriod { 5 }; // in seconds
++    constexpr unsigned fileClearingPeriod { 1 }; // in seconds
+     constexpr int numVoices { 64 };
+     constexpr unsigned maxVoices { 256 };
+     constexpr unsigned smoothingSteps { 512 };
+diff --git a/src/sfizz/FilePool.cpp b/src/sfizz/FilePool.cpp
+index 587f6171..530b4405 100644
+--- a/src/sfizz/FilePool.cpp
++++ b/src/sfizz/FilePool.cpp
+@@ -410,6 +410,25 @@ bool sfz::FilePool::preloadFile(const FileId& fileId, uint32_t maxOffset) noexce
+     return true;
+ }
+ 
++void sfz::FilePool::prepareStreaming(const FileId& fileId, bool allowed) noexcept
++{
++    const auto it = preloadedFiles.find(fileId);
++    if (it == preloadedFiles.end())
++        return;
++
++    FileData& data = it->second;
++    if (!allowed || data.fullyLoaded || loadInRam || fileId.isReverse()) {
++        data.stream.reset();
++        return;
++    }
++
++    const size_t head = data.preloadedData.getNumFrames();
++    if (data.stream)
++        data.stream->setHead(head);
++    else
++        data.stream = sfzau::Stream::open(samplePath(fileId.filename()).string(), head);
++}
++
+ void sfz::FilePool::resetPreloadCallCounts() noexcept
+ {
+     for (auto& preloadedFile: preloadedFiles)
+@@ -509,7 +528,7 @@ sfz::FileDataHolder sfz::FilePool::getFilePromise(const std::shared_ptr<FileId>&
+     // Queue the file only if no loading job has taken it yet: a job for a file
+     // already streaming or loaded returns at once, so queuing it again only
+     // fills the queue.
+-    if (!fileData.fullyLoaded && needsLoading) {
++    if (!fileData.stream && !fileData.fullyLoaded && needsLoading) {
+         QueuedFileData queuedData { fileId, &fileData };
+         if (!filesToLoad->try_push(queuedData)) {
+             if (canLoadNow) {
+@@ -550,6 +569,8 @@ void sfz::FilePool::setPreloadSize(uint32_t preloadSize) noexcept
+         const auto framesToLoad = min(frames, maxOffset + preloadSize);
+         fileData.preloadedData = readFromFile(*reader, static_cast<uint32_t>(framesToLoad));
+         fileData.fullyLoaded = frames == framesToLoad;
++        if (fileData.stream)
++            fileData.stream->setHead(static_cast<size_t>(framesToLoad));
+     }
+ }
+ 
+@@ -688,6 +709,7 @@ bool sfz::FilePool::dispatchQueuedFile() noexcept
+ 
+ void sfz::FilePool::waitForBackgroundLoading() noexcept
+ {
++    sfzau::Hub::get().pump();
+     std::lock_guard<std::mutex> guard { loadingJobsMutex };
+ 
+     // Files may have been queued by `getFilePromise` without the dispatching
+diff --git a/src/sfizz/FilePool.h b/src/sfizz/FilePool.h
+index d206a31c..102a074b 100644
+--- a/src/sfizz/FilePool.h
++++ b/src/sfizz/FilePool.h
+@@ -25,6 +25,7 @@
+ 
+ #pragma once
+ #include "Config.h"
++#include "SfzauStream.h"
+ #include "Defaults.h"
+ #include "RTSemaphore.h"
+ #include "AudioBuffer.h"
+@@ -76,9 +77,20 @@ struct FileData
+     {
+ 
+     }
+-    AudioSpan<const float> getData()
++    AudioSpan<const float> getData(int64_t position = 0)
+     {
+         ASSERT(readerCount > 0);
++        if (stream && !fullyLoaded) {
++            const auto view = stream->view(position);
++            if (view.frames > preloadedData.getNumFrames()) {
++                std::array<const float*, config::maxChannels> ptrs {};
++                const size_t channels = preloadedData.getNumChannels();
++                for (size_t i = 0; i < channels; ++i)
++                    ptrs[i] = view.channels[i];
++                return AudioSpan<const float>(ptrs, channels, 0, view.frames);
++            }
++            return AudioSpan<const float>(preloadedData);
++        }
+         if (status != Status::GarbageCollecting && availableFrames > preloadedData.getNumFrames())
+             return AudioSpan<const float>(fileData).first(availableFrames);
+         else
+@@ -98,6 +110,7 @@ struct FileData
+         lastViewerLeftAt = other.lastViewerLeftAt;
+         status = other.status.load();
+         fullyLoaded = other.fullyLoaded;
++        stream = std::move(other.stream);
+     }
+     FileData& operator=(FileData&& other)
+     {
+@@ -110,12 +123,15 @@ struct FileData
+         lastViewerLeftAt = other.lastViewerLeftAt;
+         status = other.status.load();
+         fullyLoaded = other.fullyLoaded;
++        stream = std::move(other.stream);
+         return *this;
+     }
+ 
+     FileAudioBuffer preloadedData;
+     FileInformation information;
+     FileAudioBuffer fileData {};
++    // Set for WAV files that stream from disk
++    std::shared_ptr<sfzau::Stream> stream;
+     int preloadCallCount { 0 };
+     std::atomic<Status> status { Status::Invalid };
+     bool fullyLoaded { false };
+@@ -135,11 +151,16 @@ public:
+     FileDataHolder(FileDataHolder&& other)
+     {
+         this->data = other.data;
++        this->slot = other.slot;
+         other.data = nullptr;
+     }
+     FileDataHolder& operator=(FileDataHolder&& other)
+     {
++        if (this == &other)
++            return *this;
++        reset();
+         this->data = other.data;
++        this->slot = other.slot;
+         other.data = nullptr;
+         return *this;
+     }
+@@ -149,12 +170,27 @@ public:
+             return;
+ 
+         data->readerCount += 1;
++        if (data->stream && !data->fullyLoaded)
++            slot = data->stream->acquire();
++    }
++    /** @brief The sample data readable from `position`, which also tells the disk reader where this voice is */
++    AudioSpan<const float> getData(int64_t position)
++    {
++        if (data->stream && !data->fullyLoaded) {
++            if (slot < 0)
++                return AudioSpan<const float>(data->preloadedData);
++            data->stream->setPosition(slot, position);
++        }
++        return data->getData(position);
+     }
+     void reset()
+     {
+         if (!data)
+             return;
+ 
++        if (data->stream)
++            data->stream->release(slot);
++        slot = -1;
+         data->readerCount -= 1;
+         data->lastViewerLeftAt = highResNow();
+         data = nullptr;
+@@ -169,6 +205,7 @@ public:
+     explicit operator bool() const { return data != nullptr; }
+ private:
+     FileData* data { nullptr };
++    int slot { -1 };
+     LEAK_DETECTOR(FileDataHolder);
+ };
+ 
+@@ -258,6 +295,12 @@ public:
+      */
+     bool preloadFile(const FileId& fileId, uint32_t maxOffset) noexcept;
+ 
++    /**
++     * @brief Set up disk streaming for a preloaded file, if it is a WAV which
++     * allows it. Not for the audio thread.
++     */
++    void prepareStreaming(const FileId& fileId, bool allowed) noexcept;
++
+     /**
+      * @brief Load a file and return its information. The file pool will store this
+      * data for future requests so use this function responsibly.
+diff --git a/src/sfizz/Synth.cpp b/src/sfizz/Synth.cpp
+index 2d891285..693c3fcf 100644
+--- a/src/sfizz/Synth.cpp
++++ b/src/sfizz/Synth.cpp
+@@ -43,6 +43,7 @@
+ #include <chrono>
+ #include <iostream>
+ #include <random>
++#include <absl/container/flat_hash_set.h>
+ #include <utility>
+ 
+ namespace sfz {
+@@ -499,7 +500,7 @@ void Synth::Impl::handleControlOpcodes(const std::vector<Opcode>& members)
+         case hash("hint_ram_based"):
+         {
+             FilePool& filePool = resources_.getFilePool();
+-            filePool.setRamLoading(readBool(member, Default::ramBased));
++            // SfzAU: hint_ram_based is ignored, the samples stream from disk
+         } break;
+         case hash("hint_stealing"):
+             switch(hash(member.value)) {
+@@ -826,6 +827,8 @@ void Synth::Impl::finalizeSfzLoad()
+     size_t currentRegionCount = layers_.size();
+ 
+     absl::flat_hash_map<sfz::FileId, int64_t> filesToLoad;
++    // Looped or counted samples jump backwards, so they are not streamed
++    absl::flat_hash_set<sfz::FileId> notStreamable;
+ 
+     auto removeCurrentRegion = [this, &currentRegionIndex, &currentRegionCount]() {
+         Layer* layer = layers_[currentRegionIndex].get();
+@@ -940,6 +943,8 @@ void Synth::Impl::finalizeSfzLoad()
+ 
+             auto& toLoad = filesToLoad[*region.sampleId];
+             toLoad = max(toLoad, maxOffset);
++            if (region.shouldLoop() || region.sampleCount)
++                notStreamable.insert(*region.sampleId);
+         }
+         else if (!region.isGenerator()) {
+             if (!wavePool.createFileWave(filePool, std::string(region.sampleId->filename()))) {
+@@ -1033,6 +1038,9 @@ void Synth::Impl::finalizeSfzLoad()
+ 
+     filePool.forgetReadFileInformation();
+ 
++    for (const auto& toLoad: filesToLoad)
++        filePool.prepareStreaming(toLoad.first, notStreamable.count(toLoad.first) == 0);
++
+     // Remove preloaded data with no linked regions
+     if (reloading)
+         filePool.removeUnusedPreloadedData();
+diff --git a/src/sfizz/Voice.cpp b/src/sfizz/Voice.cpp
+index c0846815..ebda6878 100644
+--- a/src/sfizz/Voice.cpp
++++ b/src/sfizz/Voice.cpp
+@@ -1487,7 +1487,7 @@ void Voice::Impl::fillWithData(AudioSpan<float> buffer, int oversampling) noexce
+         return;
+     }
+ 
+-    auto source = currentPromise_->getData();
++    auto source = currentPromise_.getData(static_cast<int64_t>(sourcePosition_));
+     if (source.getNumFrames() == 0) {
+         resources_.getLogger().log(LogMessage::Warning, "Empty source in promise");
+         return;

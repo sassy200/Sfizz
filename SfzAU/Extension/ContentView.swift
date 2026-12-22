@@ -44,7 +44,7 @@ struct ContentView: View {
     @State private var root: URL?
     @State private var files: [String] = []
     @State private var preload: UInt32 = 16384
-    @State private var voices: Int32 = 128
+    @State private var voices: Int32 = 64
     @State private var showKeys = false
     @State private var octave = 4
     @State private var sustain = false
@@ -139,7 +139,7 @@ struct ContentView: View {
         .onChange(of: preload) { v in
             if v != u.preloadSize { DispatchQueue.global().async { u.preloadSize = v } }
         }
-        Stepper("Max polyphony: \(voices)", value: $voices, in: 32...256, step: 8)
+        Stepper("Max polyphony: \(voices)", value: $voices, in: 32...64, step: 8)
             .onChange(of: voices) { v in
                 if v != u.maxVoices { DispatchQueue.global().async { u.maxVoices = v } }
             }
@@ -156,35 +156,18 @@ struct ContentView: View {
                 }
             }
             if showKeys {
-                GeometryReader { geo in
-                    let w = geo.size.width / 14
-                    let base = octave * 12
-                    let whites = [0, 2, 4, 5, 7, 9, 11, 12, 14, 16, 17, 19, 21, 23]
-                    ZStack(alignment: .topLeading) {
-                        HStack(spacing: 0) {
-                            ForEach(whites.map { base + $0 }, id: \.self) { n in
-                                Key(note: n, color: .white) { send(u, $0, UInt8(n), $1) }.frame(width: w)
-                            }
-                        }
-                        ForEach(Array(whites.enumerated()).filter { [0, 2, 5, 7, 9].contains($0.element % 12) }
-                            .map { (slot: $0.offset, note: base + $0.element + 1) }, id: \.note) { k in
-                            Key(note: k.note, color: .black) { send(u, $0, UInt8(k.note), $1) }
-                                .frame(width: w * 0.65, height: geo.size.height * 0.6)
-                                .offset(x: w * (CGFloat(k.slot) + 0.675))
-                        }
-                    }
-                }.frame(height: 140)
+                PianoKeyboard(base: octave * 12) { status, note, velocity in
+                    send(u, status, note, velocity)
+                }
+                .frame(height: 140)
             }
         }
         .onChange(of: sustain) { send(u, 0xB0, 64, $0 ? 127 : 0) }
         .onChange(of: showKeys) { if !$0 { sustain = false } }
     }
 
-    private func send(_ u: AUAudioUnit, _ status: UInt8, _ a: UInt8, _ b: UInt8) {
-        let bytes = [status, a, b]
-        bytes.withUnsafeBufferPointer {
-            u.scheduleMIDIEventBlock?(AUEventSampleTimeImmediate, 0, 3, $0.baseAddress!)
-        }
+    private func send(_ u: SfizzAudioUnit, _ status: UInt8, _ a: UInt8, _ b: UInt8) {
+        u.playMIDI(status, data1: a, data2: b)
     }
 
     private func open(_ patch: Patch, _ unit: SfizzAudioUnit) {
@@ -248,31 +231,96 @@ struct ParamSlider: View {
     }
 }
 
-/// Touch lower on a key to play louder.
-struct Key: View {
-    let note: Int
-    let color: Color
-    let send: (UInt8, UInt8) -> Void
-    @GestureState private var touchY: CGFloat? = nil
-    @State private var down = false
+struct PianoKeyboard: UIViewRepresentable {
+    let base: Int
+    let send: (UInt8, UInt8, UInt8) -> Void
 
-    var body: some View {
-        GeometryReader { geo in
-            Rectangle()
-                .fill(down ? Color.accentColor : color)
-                .border(Color.gray)
-                .gesture(DragGesture(minimumDistance: 0)
-                    .updating($touchY) { v, state, _ in state = v.startLocation.y })
-                .onChange(of: touchY) { y in
-                    if let y = y, !down {
-                        down = true
-                        send(0x90, UInt8(max(1, min(127, y / geo.size.height * 127))))
-                    } else if y == nil { release() }
-                }
-                .onDisappear { release() }
-        }
+    func makeUIView(context: Context) -> PianoView { PianoView() }
+    func updateUIView(_ view: PianoView, context: Context) {
+        view.send = send
+        view.base = base
     }
-    private func release() {
-        if down { down = false; send(0x80, 0) }
+    static func dismantleUIView(_ view: PianoView, coordinator: ()) { view.releaseAll() }
+}
+
+/// Two octaves driven by raw UIKit touches, so quick taps and chords are not lost
+/// to gesture recognition inside a host. Touch lower on a key to play louder.
+final class PianoView: UIView {
+    var send: (UInt8, UInt8, UInt8) -> Void = { _, _, _ in }
+    var base = 48 { didSet { if base != oldValue { setNeedsDisplay() } } }
+    private var held: [UITouch: Int] = [:]
+    private let whites = [0, 2, 4, 5, 7, 9, 11, 12, 14, 16, 17, 19, 21, 23]
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isMultipleTouchEnabled = true
+        isExclusiveTouch = false
+        contentMode = .redraw
+        backgroundColor = .clear
+    }
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    // Keeps scroll and swipe recognizers above the keyboard from taking the touch.
+    override func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool { false }
+
+    private func keys() -> [(note: Int, black: Bool, rect: CGRect)] {
+        let w = bounds.width / CGFloat(whites.count)
+        var result: [(note: Int, black: Bool, rect: CGRect)] = []
+        for (i, semitone) in whites.enumerated() {
+            result.append((base + semitone, false,
+                           CGRect(x: CGFloat(i) * w, y: 0, width: w, height: bounds.height)))
+        }
+        for (i, semitone) in whites.enumerated() where [0, 2, 5, 7, 9].contains(semitone % 12) {
+            result.append((base + semitone + 1, true,
+                           CGRect(x: w * (CGFloat(i) + 0.675), y: 0, width: w * 0.65, height: bounds.height * 0.6)))
+        }
+        return result
+    }
+
+    private func hit(_ point: CGPoint) -> (note: Int, velocity: UInt8)? {
+        let p = CGPoint(x: min(max(point.x, 0), bounds.width - 0.5),
+                        y: min(max(point.y, 0), bounds.height - 0.5))
+        // Black keys come last in the list and lie on top
+        guard let key = keys().reversed().first(where: { $0.rect.contains(p) }),
+              (0...127).contains(key.note) else { return nil }
+        let depth = p.y / key.rect.height
+        return (key.note, UInt8(max(1, min(127, 40 + depth * 87))))
+    }
+
+    private func update(_ touch: UITouch) {
+        let next = hit(touch.location(in: self))
+        if held[touch] == next?.note { return }
+        lift(touch)
+        guard let key = next else { return }
+        if !held.values.contains(key.note) { send(0x90, UInt8(key.note), key.velocity) }
+        held[touch] = key.note
+        setNeedsDisplay()
+    }
+
+    private func lift(_ touch: UITouch) {
+        guard let note = held.removeValue(forKey: touch) else { return }
+        if !held.values.contains(note) { send(0x80, UInt8(note), 0) }
+        setNeedsDisplay()
+    }
+
+    func releaseAll() { for touch in Array(held.keys) { lift(touch) } }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) { touches.forEach(update) }
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) { touches.forEach(update) }
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) { touches.forEach(lift) }
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { touches.forEach(lift) }
+    override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        if newWindow == nil { releaseAll() }
+    }
+
+    override func draw(_ rect: CGRect) {
+        let down = Set(held.values)
+        for key in keys() {
+            (down.contains(key.note) ? tintColor! : (key.black ? UIColor.black : UIColor.white)).setFill()
+            UIRectFill(key.rect)
+            UIColor.gray.setStroke()
+            UIBezierPath(rect: key.rect).stroke()
+        }
     }
 }

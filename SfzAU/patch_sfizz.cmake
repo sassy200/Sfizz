@@ -1,3 +1,7 @@
+# Disk streaming source; sfizz-streaming.patch wires it in.
+file(COPY "${CMAKE_CURRENT_LIST_DIR}/streaming/SfzauStream.h"
+  DESTINATION "${CMAKE_CURRENT_LIST_DIR}/sfizz/src/sfizz")
+
 # Adds load progress (0...1000) to the sfizz checkout. Safe to run repeatedly.
 set(SYNTH "${CMAKE_CURRENT_LIST_DIR}/sfizz/src/sfizz/Synth.cpp")
 file(READ "${SYNTH}" code)

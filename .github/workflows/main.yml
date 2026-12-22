@@ -10,8 +10,12 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - run: brew install xcodegen
-      - name: Get sfizz
-        run: git clone --recursive https://github.com/sfztools/sfizz.git
+      - name: Get sfizz (pinned) and add disk streaming
+        run: |
+          git clone https://github.com/sfztools/sfizz.git
+          git -C sfizz checkout 8f58bd979305f454989c9c783c6ec0a21fe8dc41
+          git -C sfizz submodule update --init --recursive
+          git -C sfizz apply ../sfizz-streaming.patch
       - name: Build sfizz
         run: |
           cmake -S . -B build -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \

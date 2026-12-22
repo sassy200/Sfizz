@@ -22,6 +22,25 @@ struct Kernel {
     std::atomic<float> param[kParams];
     float applied[kParams];
     std::vector<float> left, right;
+    // UI MIDI: one writer (main thread), one reader (audio thread)
+    std::atomic<uint32_t> uiQueue[256];
+    std::atomic<uint32_t> uiHead{0}, uiTail{0};
+    void pushUI(uint32_t message) {
+        const uint32_t head = uiHead.load(std::memory_order_relaxed);
+        if (head - uiTail.load(std::memory_order_acquire) >= 256) return;
+        uiQueue[head % 256].store(message, std::memory_order_relaxed);
+        uiHead.store(head + 1, std::memory_order_release);
+    }
+    void drainUI() {
+        uint32_t tail = uiTail.load(std::memory_order_relaxed);
+        const uint32_t head = uiHead.load(std::memory_order_acquire);
+        for (; tail != head; ++tail) {
+            const uint32_t m = uiQueue[tail % 256].load(std::memory_order_relaxed);
+            const uint8_t d[3] = {uint8_t(m >> 16), uint8_t(m >> 8), uint8_t(m)};
+            midi(0, d);
+        }
+        uiTail.store(tail, std::memory_order_release);
+    }
     ~Kernel() { sfizz_free(synth); }
 
     // Control threads only. sfizz forbids reconfiguring while rendering.
@@ -102,7 +121,7 @@ struct Kernel {
     _tree.implementorValueProvider = ^AUValue(AUParameter *p) { return k->param[p.address].load(); };
 
     _preloadSize = 16384;
-    _maxVoices = 128;
+    _maxVoices = 64;
     sfizz_set_preload_size(_k.synth, _preloadSize);
     sfizz_set_num_voices(_k.synth, _maxVoices);
     self.maximumFramesToRender = 4096;
@@ -133,7 +152,7 @@ struct Kernel {
     _k.exclusive([&] { sfizz_set_preload_size(_k.synth, _preloadSize); });
 }
 - (void)setMaxVoices:(int)voices {
-    _maxVoices = std::min(256, std::max(32, voices));
+    _maxVoices = std::min(64, std::max(32, voices));
     _k.exclusive([&] { sfizz_set_num_voices(_k.synth, _maxVoices); });
 }
 - (BOOL)loadSFZ:(NSString *)path {
@@ -146,6 +165,17 @@ struct Kernel {
     return ok;
 }
 - (void)panic { _k.panic = true; }
+- (void)playMIDI:(uint8_t)status data1:(uint8_t)data1 data2:(uint8_t)data2 {
+    _k.pushUI(uint32_t(status) << 16 | uint32_t(data1) << 8 | data2);
+}
+// Offline mixdown runs faster than the disk: let sfizz wait for the samples.
+- (void)setRenderingOffline:(BOOL)offline {
+    [super setRenderingOffline:offline];
+    _k.exclusive([&] {
+        if (offline) sfizz_enable_freewheeling(_k.synth);
+        else sfizz_disable_freewheeling(_k.synth);
+    });
+}
 - (int)activeVoices { return _k.active.load(); }
 - (int)sampleCount { return _k.samples.load(); }
 - (double)loadProgress { return sfzauLoadPermille() / 1000.0; }
@@ -175,6 +205,7 @@ struct Kernel {
         if (k->gate.exchange(true, std::memory_order_acquire)) return noErr;
         k->applyParams();
         if (k->panic.exchange(false)) sfizz_all_sound_off(k->synth);
+        k->drainUI();
         for (; event; event = event->head.next) {
             const AUEventSampleTime offset = event->head.eventSampleTime - (AUEventSampleTime)time->mSampleTime;
             const int delay = (int)std::max<AUEventSampleTime>(0, std::min<AUEventSampleTime>(offset, frames - 1));
