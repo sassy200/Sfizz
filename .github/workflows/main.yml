@@ -1,0 +1,36 @@
+name: Build IPA
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: SfzAU
+    steps:
+      - uses: actions/checkout@v5
+      - run: brew install xcodegen
+      - name: Get sfizz
+        run: git clone --recursive https://github.com/sfztools/sfizz.git
+      - name: Build sfizz
+        run: |
+          cmake -S . -B build -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          cmake --build build --target sfizz_static -j 3
+          libtool -static -o libsfizz_all.a $(find build -name '*.a')
+      - name: Build app (unsigned)
+        run: |
+          xcodegen generate
+          xcodebuild -project SfzAU.xcodeproj -scheme SfzHost -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath dd CODE_SIGNING_ALLOWED=NO build
+      - name: Package IPA
+        run: |
+          mkdir -p out/Payload
+          cp -R dd/Build/Products/Release-iphoneos/SfzHost.app out/Payload/
+          cd out && zip -qry SfzAU-unsigned.ipa Payload
+      - uses: actions/upload-artifact@v6
+        with:
+          name: SfzAU-unsigned
+          path: SfzAU/out/SfzAU-unsigned.ipa
