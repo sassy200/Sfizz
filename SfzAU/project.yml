@@ -1,0 +1,47 @@
+name: SfzAU
+options:
+  bundleIdPrefix: com.example
+  deploymentTarget: { iOS: "16.0" }
+targets:
+  SfzHost:
+    type: application
+    platform: iOS
+    sources: [App]
+    info:
+      path: App/Info.plist
+      properties:
+        UILaunchScreen: {}
+    dependencies:
+      - target: SfzExtension
+  SfzExtension:
+    type: app-extension
+    platform: iOS
+    sources: [Extension]
+    settings:
+      base:
+        SWIFT_OBJC_BRIDGING_HEADER: Extension/SfzExtension-Bridging-Header.h
+        HEADER_SEARCH_PATHS: $(SRCROOT)/sfizz/src
+        CLANG_CXX_LANGUAGE_STANDARD: c++17
+        OTHER_LDFLAGS: $(SRCROOT)/libsfizz_all.a -lc++
+    dependencies:
+      - sdk: AudioToolbox.framework
+      - sdk: AVFoundation.framework
+      - sdk: CoreAudioKit.framework
+    info:
+      path: Extension/Info.plist
+      properties:
+        CFBundleDisplayName: Sfizz Player
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.AudioUnit-UI
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).AudioUnitViewController
+          NSExtensionAttributes:
+            AudioComponents:
+              - type: aumu
+                subtype: sfzp
+                manufacturer: Demo
+                name: "Demo: Sfizz Player"
+                description: Sfizz SFZ Player
+                version: 1
+                sandboxSafe: true
+                tags: [Synthesizer]
+                factoryFunction: $(PRODUCT_MODULE_NAME).AudioUnitViewController
