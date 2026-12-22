@@ -38,6 +38,9 @@ struct ContentView: View {
     @ObservedObject var model: Model
     @StateObject private var store = PatchStore()
     @State private var picking = false
+    @State private var pickingFile = false     // false: the importer picks a folder
+    @State private var pending: URL?           // chosen .sfz still waiting for folder access
+    @State private var needFolder = false
     @State private var root: URL?
     @State private var files: [String] = []
     @State private var preload: UInt32 = 16384
@@ -67,7 +70,8 @@ struct ContentView: View {
                         }
                     }
                     Section("Folder") {
-                        Button("Open library folder…") { picking = true }
+                        Button("Open .sfz file…") { pickingFile = true; picking = true }
+                        Button("Open library folder…") { pickingFile = false; pending = nil; picking = true }
                         ForEach(files, id: \.self) { file in
                             Button(file) {
                                 guard let r = root else { return }
@@ -80,8 +84,24 @@ struct ContentView: View {
                 keyboard(unit)
             }
             .padding(8)
-            .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
-                if case .success(let url) = result { scan(url) }
+            .fileImporter(isPresented: $picking, allowedContentTypes: pickingFile ? [.data] : [.folder]) { result in
+                guard case .success(let url) = result else { return }
+                if pickingFile {
+                    openFile(url, unit)
+                } else {
+                    scan(url)
+                    if let file = pending, let path = relative(file, to: url) {
+                        unit.load(root: url, path: path)
+                        store.use(root: url, path: path)
+                    }
+                    pending = nil
+                }
+            }
+            .alert("Allow access to the samples", isPresented: $needFolder) {
+                Button("Choose folder") { pickingFile = false; picking = true }
+                Button("Cancel", role: .cancel) { pending = nil }
+            } message: {
+                Text("iOS only gave access to the .sfz file. Choose the folder that holds it and its samples. You only need to do this once per library.")
             }
         } else {
             ProgressView()
@@ -89,15 +109,19 @@ struct ContentView: View {
     }
 
     private func header(_ u: SfizzAudioUnit) -> some View {
-        TimelineView(.periodic(from: .now, by: 0.5)) { _ in
+        TimelineView(.periodic(from: .now, by: 0.2)) { _ in
             let mb = u.footprintMB
             VStack {
                 HStack {
-                    if u.status.hasPrefix("Loading") { ProgressView() }
                     Text(u.status).font(.headline).lineLimit(1)
                     Spacer()
                     Button("Panic") { sustain = false; send(u, 0xB0, 64, 0); u.panic() }
                         .buttonStyle(.borderedProminent).tint(.red)
+                }
+                if u.isLoading {
+                    ProgressView(value: u.loadProgress) {
+                        Text("\(Int(u.loadProgress * 100))%").font(.caption.monospacedDigit())
+                    }
                 }
                 Text("\(u.activeVoices) voices · \(u.sampleCount) samples · \(Int(mb)) MB\(mb > 240 ? " ⚠️ high memory" : "")")
                     .font(.caption.monospacedDigit())
@@ -166,11 +190,36 @@ struct ContentView: View {
     private func open(_ patch: Patch, _ unit: SfizzAudioUnit) {
         var stale = false
         guard let url = try? URL(resolvingBookmarkData: patch.bookmark, bookmarkDataIsStale: &stale) else {
+            pickingFile = false; pending = nil
             picking = true   // drive missing or permission lost
             return
         }
         unit.load(root: url, path: patch.path)
         store.use(root: url, path: patch.path)
+    }
+
+    /// Loads straight away if the file sits in a folder we already have access to.
+    private func openFile(_ file: URL, _ unit: SfizzAudioUnit) {
+        guard file.pathExtension.lowercased() == "sfz" else { return }
+        let known = [root].compactMap { $0 } + store.patches.compactMap {
+            var stale = false
+            return try? URL(resolvingBookmarkData: $0.bookmark, bookmarkDataIsStale: &stale)
+        }
+        for folder in known {
+            if let path = relative(file, to: folder) {
+                unit.load(root: folder, path: path)
+                store.use(root: folder, path: path)
+                return
+            }
+        }
+        pending = file
+        needFolder = true
+    }
+
+    private func relative(_ file: URL, to folder: URL) -> String? {
+        let base = folder.resolvingSymlinksInPath().path + "/"
+        let full = file.resolvingSymlinksInPath().path
+        return full.hasPrefix(base) ? String(full.dropFirst(base.count)) : nil
     }
 
     private func scan(_ url: URL) {

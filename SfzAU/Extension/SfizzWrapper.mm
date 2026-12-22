@@ -8,6 +8,9 @@
 #include <cstring>
 #include <vector>
 
+extern "C" int sfzauLoadPermille();          // added by patch_sfizz.cmake
+extern "C" void sfzauResetLoadProgress();
+
 enum { kVolume, kWidth, kCurve, kTuning, kQuality, kParams };
 
 struct Kernel {
@@ -15,6 +18,7 @@ struct Kernel {
     std::atomic<bool> gate{false};      // audio thread never waits on it
     std::atomic<bool> panic{false};
     std::atomic<int> active{0};
+    std::atomic<int> samples{0};        // cached: the pool can't be read during a load
     std::atomic<float> param[kParams];
     float applied[kParams];
     std::vector<float> left, right;
@@ -134,12 +138,17 @@ struct Kernel {
 }
 - (BOOL)loadSFZ:(NSString *)path {
     bool ok = false;
-    _k.exclusive([&] { ok = sfizz_load_file(_k.synth, path.fileSystemRepresentation); });
+    _k.exclusive([&] {
+        sfzauResetLoadProgress();
+        ok = sfizz_load_file(_k.synth, path.fileSystemRepresentation);
+        _k.samples = (int)sfizz_get_num_preloaded_samples(_k.synth);
+    });
     return ok;
 }
 - (void)panic { _k.panic = true; }
 - (int)activeVoices { return _k.active.load(); }
-- (int)sampleCount { return (int)sfizz_get_num_preloaded_samples(_k.synth); }
+- (int)sampleCount { return _k.samples.load(); }
+- (double)loadProgress { return sfzauLoadPermille() / 1000.0; }
 - (double)footprintMB {
     task_vm_info_data_t info;
     mach_msg_type_number_t count = TASK_VM_INFO_COUNT;

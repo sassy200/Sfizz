@@ -7,6 +7,8 @@ final class SfizzAudioUnit: SfizzKernelAU {
     private var relativePath: String?
     private var folder: URL?
     private(set) var status = "No instrument loaded"
+    private(set) var isLoading = false
+    private var loadCount = 0
 
     deinit { folder?.stopAccessingSecurityScopedResource() }
 
@@ -23,10 +25,18 @@ final class SfizzAudioUnit: SfizzKernelAU {
         folderBookmark = bookmark
         relativePath = path
         status = "Loading \(path)…"
+        isLoading = true
+        loadCount += 1
+        let number = loadCount
         let file = root.appendingPathComponent(path).path
         loader.async { [weak self] in
-            let ok = self?.loadSFZ(file) ?? false
-            DispatchQueue.main.async { self?.status = ok ? path : "Failed to load \(path)" }
+            guard let self = self else { return }
+            let ok = self.loadSFZ(file)
+            DispatchQueue.main.async {
+                guard number == self.loadCount else { return }   // a newer load is queued
+                self.isLoading = false
+                self.status = ok ? path : "Failed to load \(path)"
+            }
         }
     }
 

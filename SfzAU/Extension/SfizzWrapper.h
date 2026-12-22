@@ -6,6 +6,7 @@ NS_ASSUME_NONNULL_BEGIN
 @interface SfizzKernelAU : AUAudioUnit
 @property (nonatomic) uint32_t preloadSize;   // 4096...65536
 @property (nonatomic) int maxVoices;          // 32...256
+@property (nonatomic, readonly) double loadProgress;  // 0...1, safe to poll while loading
 @property (nonatomic, readonly) int activeVoices;
 @property (nonatomic, readonly) int sampleCount;
 @property (nonatomic, readonly) double footprintMB;
