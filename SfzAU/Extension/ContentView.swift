@@ -1,0 +1,229 @@
+import AudioToolbox
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct Patch: Codable, Identifiable {
+    var bookmark: Data
+    var folder: String
+    var path: String
+    var favorite = false
+    var id: String { folder + "/" + path }
+}
+
+final class PatchStore: ObservableObject {
+    @Published var patches: [Patch] = [] {
+        didSet { UserDefaults.standard.set(try? JSONEncoder().encode(patches), forKey: "patches") }
+    }
+    init() {
+        if let d = UserDefaults.standard.data(forKey: "patches"),
+           let p = try? JSONDecoder().decode([Patch].self, from: d) { patches = p }
+    }
+    var sorted: [Patch] { patches.filter(\.favorite) + patches.filter { !$0.favorite } }
+
+    func use(root: URL, path: String) {
+        let scoped = root.startAccessingSecurityScopedResource()
+        defer { if scoped { root.stopAccessingSecurityScopedResource() } }
+        guard let b = try? root.bookmarkData() else { return }
+        var patch = Patch(bookmark: b, folder: root.lastPathComponent, path: path)
+        patch.favorite = patches.first { $0.id == patch.id }?.favorite ?? false
+        patches.removeAll { $0.id == patch.id }
+        patches.insert(patch, at: 0)
+    }
+    func toggle(_ patch: Patch) {
+        if let i = patches.firstIndex(where: { $0.id == patch.id }) { patches[i].favorite.toggle() }
+    }
+}
+
+struct ContentView: View {
+    @ObservedObject var model: Model
+    @StateObject private var store = PatchStore()
+    @State private var picking = false
+    @State private var root: URL?
+    @State private var files: [String] = []
+    @State private var preload: UInt32 = 16384
+    @State private var voices: Int32 = 128
+    @State private var showKeys = false
+    @State private var octave = 4
+    @State private var sustain = false
+
+    var body: some View {
+        if let unit = model.unit {
+            VStack(spacing: 8) {
+                header(unit)
+                List {
+                    Section("Controls") { controls(unit) }
+                    Section("Recent and favorites") {
+                        ForEach(store.sorted) { patch in
+                            HStack {
+                                Button { store.toggle(patch) } label: {
+                                    Image(systemName: patch.favorite ? "star.fill" : "star")
+                                }
+                                Button(patch.id) { open(patch, unit) }
+                            }.buttonStyle(.borderless)
+                        }
+                        .onDelete { rows in
+                            let ids = rows.map { store.sorted[$0].id }
+                            store.patches.removeAll { ids.contains($0.id) }
+                        }
+                    }
+                    Section("Folder") {
+                        Button("Open library folder…") { picking = true }
+                        ForEach(files, id: \.self) { file in
+                            Button(file) {
+                                guard let r = root else { return }
+                                unit.load(root: r, path: file)
+                                store.use(root: r, path: file)
+                            }
+                        }
+                    }
+                }
+                keyboard(unit)
+            }
+            .padding(8)
+            .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
+                if case .success(let url) = result { scan(url) }
+            }
+        } else {
+            ProgressView()
+        }
+    }
+
+    private func header(_ u: SfizzAudioUnit) -> some View {
+        TimelineView(.periodic(from: .now, by: 0.5)) { _ in
+            let mb = u.footprintMB
+            VStack {
+                HStack {
+                    if u.status.hasPrefix("Loading") { ProgressView() }
+                    Text(u.status).font(.headline).lineLimit(1)
+                    Spacer()
+                    Button("Panic") { sustain = false; send(u, 0xB0, 64, 0); u.panic() }
+                        .buttonStyle(.borderedProminent).tint(.red)
+                }
+                Text("\(u.activeVoices) voices · \(u.sampleCount) samples · \(Int(mb)) MB\(mb > 240 ? " ⚠️ high memory" : "")")
+                    .font(.caption.monospacedDigit())
+                    .foregroundColor(mb > 240 ? .orange : .secondary)
+            }
+        }
+    }
+
+    @ViewBuilder private func controls(_ u: SfizzAudioUnit) -> some View {
+        ForEach(u.parameterTree?.allParameters ?? [], id: \.address) { ParamSlider(param: $0) }
+        Picker("Preload frames", selection: $preload) {
+            ForEach([4096, 8192, 16384, 32768, 65536] as [UInt32], id: \.self) { Text("\($0)").tag($0) }
+        }
+        .onAppear { preload = u.preloadSize; voices = u.maxVoices }
+        .onChange(of: preload) { v in
+            if v != u.preloadSize { DispatchQueue.global().async { u.preloadSize = v } }
+        }
+        Stepper("Max polyphony: \(voices)", value: $voices, in: 32...256, step: 8)
+            .onChange(of: voices) { v in
+                if v != u.maxVoices { DispatchQueue.global().async { u.maxVoices = v } }
+            }
+    }
+
+    private func keyboard(_ u: SfizzAudioUnit) -> some View {
+        VStack {
+            HStack {
+                Button(showKeys ? "Hide keys" : "Show keys") { showKeys.toggle() }
+                Spacer()
+                if showKeys {
+                    Stepper("C\(octave - 1)", value: $octave, in: 0...8).fixedSize()
+                    Toggle("Sustain", isOn: $sustain).toggleStyle(.button)
+                }
+            }
+            if showKeys {
+                GeometryReader { geo in
+                    let w = geo.size.width / 14
+                    let base = octave * 12
+                    let whites = [0, 2, 4, 5, 7, 9, 11, 12, 14, 16, 17, 19, 21, 23]
+                    ZStack(alignment: .topLeading) {
+                        HStack(spacing: 0) {
+                            ForEach(whites.map { base + $0 }, id: \.self) { n in
+                                Key(note: n, color: .white) { send(u, $0, UInt8(n), $1) }.frame(width: w)
+                            }
+                        }
+                        ForEach(Array(whites.enumerated()).filter { [0, 2, 5, 7, 9].contains($0.element % 12) }
+                            .map { (slot: $0.offset, note: base + $0.element + 1) }, id: \.note) { k in
+                            Key(note: k.note, color: .black) { send(u, $0, UInt8(k.note), $1) }
+                                .frame(width: w * 0.65, height: geo.size.height * 0.6)
+                                .offset(x: w * (CGFloat(k.slot) + 0.675))
+                        }
+                    }
+                }.frame(height: 140)
+            }
+        }
+        .onChange(of: sustain) { send(u, 0xB0, 64, $0 ? 127 : 0) }
+        .onChange(of: showKeys) { if !$0 { sustain = false } }
+    }
+
+    private func send(_ u: AUAudioUnit, _ status: UInt8, _ a: UInt8, _ b: UInt8) {
+        let bytes = [status, a, b]
+        bytes.withUnsafeBufferPointer {
+            u.scheduleMIDIEventBlock?(AUEventSampleTimeImmediate, 0, 3, $0.baseAddress!)
+        }
+    }
+
+    private func open(_ patch: Patch, _ unit: SfizzAudioUnit) {
+        var stale = false
+        guard let url = try? URL(resolvingBookmarkData: patch.bookmark, bookmarkDataIsStale: &stale) else {
+            picking = true   // drive missing or permission lost
+            return
+        }
+        unit.load(root: url, path: patch.path)
+        store.use(root: url, path: patch.path)
+    }
+
+    private func scan(_ url: URL) {
+        root?.stopAccessingSecurityScopedResource()
+        _ = url.startAccessingSecurityScopedResource()
+        root = url
+        let all = FileManager.default.enumerator(atPath: url.path)?.compactMap { $0 as? String } ?? []
+        files = all.filter { $0.lowercased().hasSuffix(".sfz") }.sorted()
+    }
+}
+
+struct ParamSlider: View {
+    let param: AUParameter
+    @State private var value: Float = 0
+    @State private var editing = false
+    private let timer = Timer.publish(every: 0.3, on: .main, in: .common).autoconnect()
+
+    var body: some View {
+        VStack(alignment: .leading) {
+            Text("\(param.displayName): \(value, specifier: "%.2f")").font(.caption)
+            Slider(value: Binding(get: { value }, set: { value = $0; param.value = $0 }),
+                   in: param.minValue...param.maxValue) { editing = $0 }
+        }
+        .onAppear { value = param.value }
+        .onReceive(timer) { _ in if !editing { value = param.value } }   // follows host automation
+    }
+}
+
+/// Touch lower on a key to play louder.
+struct Key: View {
+    let note: Int
+    let color: Color
+    let send: (UInt8, UInt8) -> Void
+    @GestureState private var touchY: CGFloat? = nil
+    @State private var down = false
+
+    var body: some View {
+        GeometryReader { geo in
+            Rectangle()
+                .fill(down ? Color.accentColor : color)
+                .border(Color.gray)
+                .gesture(DragGesture(minimumDistance: 0)
+                    .updating($touchY) { v, state, _ in state = v.startLocation.y })
+                .onChange(of: touchY) { y in
+                    if let y = y, !down {
+                        down = true
+                        send(0x90, UInt8(max(1, min(127, y / geo.size.height * 127))))
+                    } else if y == nil { release() }
+                }
+                .onDisappear { release() }
+        }
+    }
+    private func release() {
+        if down { down = false; send(0x80, 0) }
+    }
+}
