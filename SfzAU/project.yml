@@ -2,6 +2,7 @@ name: SfzAU
 options:
   bundleIdPrefix: com.example
   deploymentTarget: { iOS: "16.0" }
+  preGenCommand: bash fetch_art.sh
 targets:
   SfzHost:
     type: application

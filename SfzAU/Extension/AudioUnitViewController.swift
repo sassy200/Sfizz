@@ -16,8 +16,8 @@ public final class AudioUnitViewController: AUViewController, AUAudioUnitFactory
 
     public override func viewDidLoad() {
         super.viewDidLoad()
-        preferredContentSize = CGSize(width: 700, height: 560)
-        let host = UIHostingController(rootView: ContentView(model: model))
+        preferredContentSize = CGSize(width: 775, height: 515)
+        let host = UIHostingController(rootView: EditorView(model: model))
         addChild(host)
         host.view.frame = view.bounds
         host.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
