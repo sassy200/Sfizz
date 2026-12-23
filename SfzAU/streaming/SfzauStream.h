@@ -1,11 +1,11 @@
-// SfzAU: low-RAM disk streaming for uncompressed WAV samples.
+// SfzAU: low-RAM disk streaming for WAV and FLAC samples.
 //
 // sfizz reads a sample through one planar float pointer. Each stream reserves
 // address space for the whole sample, but a reader thread only fills the chunks
 // just ahead of the playing voices and returns the ones behind them to the OS,
 // so resident memory follows the number of voices, not the size of the file.
-// The file is read with pread(): no page faults on the audio thread, and an
-// unplugged drive gives a read error instead of a SIGBUS.
+// The audio thread never touches the file. WAV is read with pread(), FLAC is
+// decoded by the dr_flac that sfizz already links (one decoder per playing sample).
 //
 // Audio thread: acquire(), release(), setPosition(), view(). No locks, no I/O.
 #pragma once
@@ -29,25 +29,49 @@
 
 namespace sfzau {
 
+// dr_flac entry points under private names, so this header does not clash with
+// (or need the include path of) dr_flac.h.
+#define SFZAU_STR2(x) #x
+#define SFZAU_STR(x) SFZAU_STR2(x)
+#define SFZAU_SYM(name) __asm__(SFZAU_STR(__USER_LABEL_PREFIX__) name)
+void* flacOpen(const char* path, const void* alloc) SFZAU_SYM("drflac_open_file");
+void flacClose(void* flac) SFZAU_SYM("drflac_close");
+uint64_t flacRead(void* flac, uint64_t frames, float* out) SFZAU_SYM("drflac_read_pcm_frames_f32");
+uint32_t flacSeek(void* flac, uint64_t frame) SFZAU_SYM("drflac_seek_to_pcm_frame");
+
 constexpr size_t kChunkFrames = 16384;   // 64 KiB per channel: a whole number of pages
 constexpr size_t kChunkBytes = kChunkFrames * sizeof(float);
 constexpr int kSlots = 128;              // voices reading one sample at once
 constexpr int kAheadChunks = 4;          // about 1.5 s at 44.1 kHz
 constexpr int kIdleMs = 1000;
 
-struct WavLayout {
+struct Layout {
     uint64_t dataOffset { 0 };
     uint64_t frames { 0 };
     int channels { 0 };
-    int bytes { 0 };      // per sample: 2, 3 or 4
+    int bytes { 0 };      // WAV only, per sample: 2, 3 or 4
     bool isFloat { false };
+    bool isFlac { false };
 };
 
 inline uint32_t le32(const unsigned char* p) { return p[0] | p[1] << 8 | p[2] << 16 | uint32_t(p[3]) << 24; }
 inline uint16_t le16(const unsigned char* p) { return uint16_t(p[0] | p[1] << 8); }
 
+/// Native FLAC (not Ogg), mono or stereo, with its length in STREAMINFO.
+inline bool parseFlac(int fd, Layout& out)
+{
+    unsigned char h[26];
+    if (pread(fd, h, 26, 0) != 26 || std::memcmp(h, "fLaC", 4) != 0 || (h[4] & 0x7F) != 0)
+        return false;
+    out.isFlac = true;
+    out.channels = ((h[20] >> 1) & 7) + 1;
+    out.frames = uint64_t(h[21] & 0x0F) << 32 | uint64_t(h[22]) << 24
+        | uint64_t(h[23]) << 16 | uint64_t(h[24]) << 8 | h[25];
+    return out.channels <= 2 && out.frames > 0;
+}
+
 /// PCM 16/24/32 or float32 WAV (RIFF or RF64), mono or stereo. False for anything else.
-inline bool parseWav(int fd, WavLayout& out)
+inline bool parseWav(int fd, Layout& out)
 {
     struct stat st;
     if (fstat(fd, &st) != 0)
@@ -137,14 +161,18 @@ public:
         size_t frames { 0 };
     };
 
-    /// Null if the file is not a WAV this class can stream.
+    /// Null if the file is not a WAV or FLAC this class can stream.
     static std::shared_ptr<Stream> open(const std::string& path, size_t headFrames)
     {
         const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd < 0)
             return {};
-        WavLayout layout;
-        const bool ok = parseWav(fd, layout);
+        Layout layout;
+        bool ok = parseFlac(fd, layout);
+        if (!ok) {
+            layout = Layout {};
+            ok = parseWav(fd, layout);
+        }
         ::close(fd); // reopened while playing: iOS allows only a few hundred open files
         if (!ok)
             return {};
@@ -209,7 +237,7 @@ public:
 private:
     friend class Hub;
 
-    Stream(const std::string& path, const WavLayout& layout, size_t head)
+    Stream(const std::string& path, const Layout& layout, size_t head)
         : path_(path), layout_(layout)
         , chunks_(static_cast<size_t>((layout.frames + kChunkFrames - 1) / kChunkFrames))
         , stride_((chunks_ + 2) * kChunkFrames) // a zero guard chunk on both sides
@@ -227,15 +255,34 @@ private:
 
     size_t mapBytes() const { return stride_ * layout_.channels * sizeof(float); }
 
+    bool openSource()
+    {
+        if (layout_.isFlac) {
+            flac_ = flacOpen(path_.c_str(), nullptr);
+            flacAt_ = 0;
+            return flac_ != nullptr;
+        }
+        fd_ = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
+        return fd_ >= 0;
+    }
+
+    void closeSource()
+    {
+        if (flac_)
+            flacClose(flac_);
+        flac_ = nullptr;
+        if (fd_ >= 0)
+            ::close(fd_);
+        fd_ = -1;
+    }
+
     bool map()
     {
-        fd_ = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
-        if (fd_ < 0)
+        if (!openSource())
             return false;
         void* p = mmap(nullptr, mapBytes(), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
         if (p == MAP_FAILED) {
-            ::close(fd_);
-            fd_ = -1;
+            closeSource();
             return false;
         }
         base_.store(static_cast<float*>(p));
@@ -249,9 +296,7 @@ private:
         float* p = base_.exchange(nullptr);
         if (p)
             munmap(p, mapBytes());
-        if (fd_ >= 0)
-            ::close(fd_);
-        fd_ = -1;
+        closeSource();
     }
 
     void evictIfIdle(std::chrono::steady_clock::time_point now)
@@ -306,21 +351,48 @@ private:
 
     void fill(size_t c, std::vector<unsigned char>& scratch)
     {
-        const size_t frameBytes = static_cast<size_t>(layout_.bytes) * layout_.channels;
         const uint64_t first = uint64_t(c) * kChunkFrames;
         const size_t frames = static_cast<size_t>(std::min<uint64_t>(kChunkFrames, layout_.frames - first));
+        if (layout_.isFlac ? fillFlac(c, first, frames, scratch) : fillWav(c, first, frames, scratch))
+            ready_[c].store(true);
+    }
+
+    float* chunkData(int ch, size_t c) const { return base_.load() + ch * stride_ + (c + 1) * kChunkFrames; }
+
+    bool fillFlac(size_t c, uint64_t first, size_t frames, std::vector<unsigned char>& scratch)
+    {
+        if (!flac_ && !openSource())
+            return false;
+        scratch.resize(frames * layout_.channels * sizeof(float));
+        float* in = reinterpret_cast<float*>(scratch.data());
+        // Sequential reads cost no seek; a voice elsewhere in the file does
+        if ((flacAt_ != first && !flacSeek(flac_, first)) || flacRead(flac_, frames, in) != frames) {
+            closeSource(); // decoder state is unknown: start clean next time
+            return false;
+        }
+        flacAt_ = first + frames;
+        for (int ch = 0; ch < layout_.channels; ++ch) {
+            float* out = chunkData(ch, c);
+            for (size_t i = 0; i < frames; ++i)
+                out[i] = in[i * layout_.channels + ch];
+        }
+        return true;
+    }
+
+    bool fillWav(size_t c, uint64_t first, size_t frames, std::vector<unsigned char>& scratch)
+    {
+        const size_t frameBytes = static_cast<size_t>(layout_.bytes) * layout_.channels;
         scratch.resize(frames * frameBytes);
         size_t got = 0;
         while (got < scratch.size()) {
             const ssize_t n = pread(fd_, scratch.data() + got, scratch.size() - got,
                 static_cast<off_t>(layout_.dataOffset + first * frameBytes + got));
             if (n <= 0)
-                return; // drive gone: the voice stops at the last chunk that was read
+                return false; // drive gone: the voice stops at the last chunk that was read
             got += static_cast<size_t>(n);
         }
-        float* base = base_.load();
         for (int ch = 0; ch < layout_.channels; ++ch) {
-            float* out = base + ch * stride_ + (c + 1) * kChunkFrames;
+            float* out = chunkData(ch, c);
             const unsigned char* in = scratch.data() + ch * layout_.bytes;
             if (layout_.isFloat) {
                 for (size_t i = 0; i < frames; ++i, in += frameBytes)
@@ -337,11 +409,11 @@ private:
                     out[i] = static_cast<int32_t>(le32(in)) * (1.0f / 2147483648.0f);
             }
         }
-        ready_[c].store(true);
+        return true;
     }
 
     const std::string path_;
-    const WavLayout layout_;
+    const Layout layout_;
     const size_t chunks_;
     const size_t stride_;
     std::unique_ptr<std::atomic<bool>[]> ready_;
@@ -352,6 +424,8 @@ private:
     std::atomic<int> users_ { 0 };
     std::chrono::steady_clock::time_point lastUsed_ {};
     int fd_ { -1 };
+    void* flac_ { nullptr };
+    uint64_t flacAt_ { 0 };
 };
 
 inline void Hub::add(Stream* s)
