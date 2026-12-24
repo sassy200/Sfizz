@@ -36,13 +36,8 @@ final class PatchStore: ObservableObject {
 
 struct ContentView: View {
     @ObservedObject var model: Model
+    @ObservedObject private var library = Library.shared
     @StateObject private var store = PatchStore()
-    @State private var picking = false
-    @State private var pickingFile = false     // false: the picker chooses a folder
-    @State private var pending: URL?           // chosen .sfz still waiting for folder access
-    @State private var needFolder = false
-    @State private var root: URL?
-    @State private var files: [String] = []
     @State private var preload: UInt32 = 16384
     @State private var voices: Int32 = 64
     @State private var showKeys = false
@@ -54,7 +49,16 @@ struct ContentView: View {
             VStack(spacing: 8) {
                 header(unit)
                 List {
-                    Section("Controls") { controls(unit) }
+                    Section("Folder") {
+                        Button("Open library folder…") { chooseFolder(unit) }
+                        Button("Open .sfz file…") { library.pick([.data]) { openFile($0, unit) } }
+                        if !library.message.isEmpty { Text(library.message).font(.caption) }
+                        ForEach(library.files, id: \.self) { file in
+                            Button(file) {
+                                if let r = library.root { load(r, file, unit) }
+                            }
+                        }
+                    }
                     Section("Recent and favorites") {
                         ForEach(store.sorted) { patch in
                             HStack {
@@ -69,40 +73,12 @@ struct ContentView: View {
                             store.patches.removeAll { ids.contains($0.id) }
                         }
                     }
-                    Section("Folder") {
-                        Button("Open .sfz file…") { pickingFile = true; picking = true }
-                        Button("Open library folder…") { pickingFile = false; pending = nil; picking = true }
-                        ForEach(files, id: \.self) { file in
-                            Button(file) {
-                                guard let r = root else { return }
-                                unit.load(root: r, path: file)
-                                store.use(root: r, path: file)
-                            }
-                        }
-                    }
+                    Section("Controls") { controls(unit) }
                 }
                 keyboard(unit)
             }
             .padding(8)
-            .background(DocumentPicker(isPresented: $picking,
-                                       types: pickingFile ? [.data] : [.folder]) { url in
-                if pickingFile {
-                    openFile(url, unit)
-                } else {
-                    scan(url)
-                    if let file = pending, let path = relative(file, to: url) {
-                        unit.load(root: url, path: path)
-                        store.use(root: url, path: path)
-                    }
-                    pending = nil
-                }
-            })
-            .alert("Allow access to the samples", isPresented: $needFolder) {
-                Button("Choose folder") { pickingFile = false; picking = true }
-                Button("Cancel", role: .cancel) { pending = nil }
-            } message: {
-                Text("iOS only gave access to the .sfz file. Choose the folder that holds it and its samples. You only need to do this once per library.")
-            }
+            .background(Anchor())
         } else {
             ProgressView()
         }
@@ -115,7 +91,7 @@ struct ContentView: View {
                 HStack {
                     Text(u.status).font(.headline).lineLimit(1)
                     Spacer()
-                    Button("Panic") { sustain = false; send(u, 0xB0, 64, 0); u.panic() }
+                    Button("Panic") { sustain = false; u.playMIDI(0xB0, data1: 64, data2: 0); u.panic() }
                         .buttonStyle(.borderedProminent).tint(.red)
                 }
                 if u.isLoading {
@@ -157,46 +133,55 @@ struct ContentView: View {
             }
             if showKeys {
                 PianoKeyboard(base: octave * 12) { status, note, velocity in
-                    send(u, status, note, velocity)
+                    u.playMIDI(status, data1: note, data2: velocity)
                 }
                 .frame(height: 140)
             }
         }
-        .onChange(of: sustain) { send(u, 0xB0, 64, $0 ? 127 : 0) }
+        .onChange(of: sustain) { u.playMIDI(0xB0, data1: 64, data2: $0 ? 127 : 0) }
         .onChange(of: showKeys) { if !$0 { sustain = false } }
     }
 
-    private func send(_ u: SfizzAudioUnit, _ status: UInt8, _ a: UInt8, _ b: UInt8) {
-        u.playMIDI(status, data1: a, data2: b)
+    private func load(_ root: URL, _ path: String, _ unit: SfizzAudioUnit) {
+        unit.load(root: root, path: path)
+        store.use(root: root, path: path)
+    }
+
+    private func chooseFolder(_ unit: SfizzAudioUnit) {
+        library.pick([.folder]) { url in
+            library.scan(url)
+            if let file = library.pending, let path = relative(file, to: url) { load(url, path, unit) }
+            library.pending = nil
+        }
     }
 
     private func open(_ patch: Patch, _ unit: SfizzAudioUnit) {
         var stale = false
         guard let url = try? URL(resolvingBookmarkData: patch.bookmark, bookmarkDataIsStale: &stale) else {
-            pickingFile = false; pending = nil
-            picking = true   // drive missing or permission lost
+            library.message = "Folder unavailable: open it again"
             return
         }
-        unit.load(root: url, path: patch.path)
-        store.use(root: url, path: patch.path)
+        load(url, patch.path, unit)
     }
 
     /// Loads straight away if the file sits in a folder we already have access to.
     private func openFile(_ file: URL, _ unit: SfizzAudioUnit) {
-        guard file.pathExtension.lowercased() == "sfz" else { return }
-        let known = [root].compactMap { $0 } + store.patches.compactMap {
+        guard file.pathExtension.lowercased() == "sfz" else {
+            library.message = "That is not an .sfz file"
+            return
+        }
+        let known = [library.root].compactMap { $0 } + store.patches.compactMap {
             var stale = false
             return try? URL(resolvingBookmarkData: $0.bookmark, bookmarkDataIsStale: &stale)
         }
         for folder in known {
             if let path = relative(file, to: folder) {
-                unit.load(root: folder, path: path)
-                store.use(root: folder, path: path)
+                load(folder, path, unit)
                 return
             }
         }
-        pending = file
-        needFolder = true
+        library.pending = file
+        library.message = "Now tap Open library folder and choose the folder holding this file and its samples"
     }
 
     private func relative(_ file: URL, to folder: URL) -> String? {
@@ -204,50 +189,13 @@ struct ContentView: View {
         let full = file.resolvingSymlinksInPath().path
         return full.hasPrefix(base) ? String(full.dropFirst(base.count)) : nil
     }
-
-    private func scan(_ url: URL) {
-        root?.stopAccessingSecurityScopedResource()
-        _ = url.startAccessingSecurityScopedResource()
-        root = url
-        let all = FileManager.default.enumerator(atPath: url.path)?.compactMap { $0 as? String } ?? []
-        files = all.filter { $0.lowercased().hasSuffix(".sfz") }.sorted()
-    }
 }
 
-/// Presents the UIKit document picker from a view controller inside the plugin's own view.
-private struct DocumentPicker: UIViewControllerRepresentable {
-    @Binding var isPresented: Bool
-    let types: [UTType]
-    let onPick: (URL) -> Void
-
-    func makeCoordinator() -> Coordinator { Coordinator(self) }
+/// Gives the library a view controller to present from.
+private struct Anchor: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> UIViewController { UIViewController() }
-
     func updateUIViewController(_ host: UIViewController, context: Context) {
-        context.coordinator.parent = self
-        guard isPresented, host.presentedViewController == nil else { return }
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types)
-        picker.delegate = context.coordinator
-        DispatchQueue.main.async {
-            if host.presentedViewController == nil { host.present(picker, animated: true) }
-        }
-    }
-
-    final class Coordinator: NSObject, UIDocumentPickerDelegate {
-        var parent: DocumentPicker
-        init(_ parent: DocumentPicker) { self.parent = parent }
-
-        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-            parent.isPresented = false
-            guard let url = urls.first else { return }
-            let pick = parent.onPick
-            // Wait for the picker to close so a follow-up alert can appear.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { pick(url) }
-        }
-
-        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
-            parent.isPresented = false
-        }
+        Library.shared.anchor = host
     }
 }
 
@@ -286,6 +234,8 @@ final class PianoView: UIView {
     var send: (UInt8, UInt8, UInt8) -> Void = { _, _, _ in }
     var base = 48 { didSet { if base != oldValue { setNeedsDisplay() } } }
     private var held: [UITouch: Int] = [:]
+    private var lit: Set<Int> = []
+    private var timer: Timer?
     private let whites = [0, 2, 4, 5, 7, 9, 11, 12, 14, 16, 17, 19, 21, 23]
 
     override init(frame: CGRect) {
@@ -348,11 +298,22 @@ final class PianoView: UIView {
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { touches.forEach(lift) }
     override func willMove(toWindow newWindow: UIWindow?) {
         super.willMove(toWindow: newWindow)
-        if newWindow == nil { releaseAll() }
+        timer?.invalidate()
+        timer = nil
+        if newWindow == nil { releaseAll(); return }
+        // Poll notes held by the host or a MIDI controller.
+        let t = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in self?.poll() }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    private func poll() {
+        let now = Set((0..<128).filter { sfzauNoteDown(Int32($0)) })
+        if now != lit { lit = now; setNeedsDisplay() }
     }
 
     override func draw(_ rect: CGRect) {
-        let down = Set(held.values)
+        let down = lit.union(held.values)
         for key in keys() {
             (down.contains(key.note) ? tintColor! : (key.black ? UIColor.black : UIColor.white)).setFill()
             UIRectFill(key.rect)

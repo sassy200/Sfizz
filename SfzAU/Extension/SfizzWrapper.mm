@@ -11,6 +11,19 @@
 extern "C" int sfzauLoadPermille();          // added by patch_sfizz.cmake
 extern "C" void sfzauResetLoadProgress();
 
+// Held notes for the on-screen keyboard (shared by all instances in this process).
+static std::atomic<uint64_t> gNotes[2];
+static void setNote(int note, bool down) {
+    const uint64_t bit = 1ull << (note & 63);
+    if (down) gNotes[note >> 6].fetch_or(bit, std::memory_order_relaxed);
+    else gNotes[note >> 6].fetch_and(~bit, std::memory_order_relaxed);
+}
+static void clearNotes() { gNotes[0] = 0; gNotes[1] = 0; }
+extern "C" bool sfzauNoteDown(int note) {
+    if (note < 0 || note > 127) return false;
+    return gNotes[note >> 6].load(std::memory_order_relaxed) >> (note & 63) & 1;
+}
+
 enum { kVolume, kWidth, kCurve, kTuning, kQuality, kParams };
 
 struct Kernel {
@@ -53,11 +66,13 @@ struct Kernel {
         const int type = d[0] & 0xF0, a = d[1] & 127, b = d[2] & 127;
         if (type == 0x90 && b > 0) {
             float v = std::pow(b / 127.f, param[kCurve].load(std::memory_order_relaxed));
+            setNote(a, true);
             sfizz_send_hd_note_on(synth, delay, a, v);
         } else if (type == 0x80 || type == 0x90) {
+            setNote(a, false);
             sfizz_send_hd_note_off(synth, delay, a, b / 127.f);
         } else if (type == 0xB0) {
-            if (a == 120 || a == 123) sfizz_all_sound_off(synth);
+            if (a == 120 || a == 123) { clearNotes(); sfizz_all_sound_off(synth); }
             else sfizz_send_hdcc(synth, delay, a, b / 127.f);
         } else if (type == 0xE0) {
             sfizz_send_pitch_wheel(synth, delay, ((b << 7) | a) - 8192);
@@ -158,13 +173,14 @@ struct Kernel {
 - (BOOL)loadSFZ:(NSString *)path {
     bool ok = false;
     _k.exclusive([&] {
+        clearNotes();
         sfzauResetLoadProgress();
         ok = sfizz_load_file(_k.synth, path.fileSystemRepresentation);
         _k.samples = (int)sfizz_get_num_preloaded_samples(_k.synth);
     });
     return ok;
 }
-- (void)panic { _k.panic = true; }
+- (void)panic { clearNotes(); _k.panic = true; }
 - (void)playMIDI:(uint8_t)status data1:(uint8_t)data1 data2:(uint8_t)data2 {
     _k.pushUI(uint32_t(status) << 16 | uint32_t(data1) << 8 | data2);
 }
