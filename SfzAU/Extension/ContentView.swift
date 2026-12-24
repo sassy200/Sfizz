@@ -55,6 +55,10 @@ struct ContentView: View {
                         Button("Import files (copy)…") { library.importCopies() }
                         Text("If Open does nothing, use Import: select the .sfz and its samples together.")
                             .font(.caption).foregroundColor(.secondary)
+                        Button("Diagnostics") { library.diagnose() }
+                        if !library.report.isEmpty {
+                            Text(library.report).font(.caption2.monospaced()).textSelection(.enabled)
+                        }
                         if !library.message.isEmpty { Text(library.message).font(.caption) }
                         ForEach(library.files, id: \.self) { file in
                             Button(file) {

@@ -8,20 +8,58 @@ final class Library: NSObject, ObservableObject, UIDocumentPickerDelegate {
     @Published private(set) var root: URL?
     @Published private(set) var files: [String] = []
     @Published var message = ""
+    @Published private(set) var report = ""
     var pending: URL?              // chosen .sfz still waiting for folder access
     weak var anchor: UIViewController?
     private var onPick: ((URL) -> Void)?
     private var copying = false
+    private weak var lastPicker: UIViewController?
+    private var events = UserDefaults.standard.stringArray(forKey: "diag") ?? []
+
+    private func note(_ text: String) {
+        let format = DateFormatter()
+        format.dateFormat = "HH:mm:ss"
+        events = Array((events + ["\(format.string(from: Date())) \(text)"]).suffix(20))
+        UserDefaults.standard.set(events, forKey: "diag")
+    }
+
+    func diagnose() {
+        let onScreen = lastPicker?.view.window != nil
+        report = (["Diagnostics 1, iOS \(UIDevice.current.systemVersion)",
+                   "Plugin ID: \(Bundle.main.bundleIdentifier ?? "unknown")",
+                   signing(),
+                   "Picker still on screen: \(onScreen ? "yes" : "no")"] + events).joined(separator: "\n")
+    }
+
+    /// Reads the profile the signing app put in the plugin.
+    private func signing() -> String {
+        guard let url = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
+              let data = try? Data(contentsOf: url),
+              let text = String(data: data, encoding: .isoLatin1),
+              let start = text.range(of: "<?xml"),
+              let end = text.range(of: "</plist>"),
+              let plist = (try? PropertyListSerialization.propertyList(
+                  from: Data(text[start.lowerBound..<end.upperBound].utf8), format: nil)) as? [String: Any],
+              let rights = plist["Entitlements"] as? [String: Any],
+              let appID = rights["application-identifier"] as? String
+        else { return "Signing: no readable profile in the plugin" }
+        let signed = appID.split(separator: ".").dropFirst().joined(separator: ".")
+        let verdict = signed.hasSuffix("*") ? "wildcard"
+            : signed == Bundle.main.bundleIdentifier ? "matches" : "MISMATCH"
+        return "Signed as: \(appID) (\(verdict))"
+    }
 
     func pick(_ types: [UTType], then: @escaping (URL) -> Void) {
         copying = false
         onPick = then
+        note(types.contains(.folder) ? "Tapped open folder" : "Tapped open file")
         present(UIDocumentPickerViewController(forOpeningContentTypes: types))
     }
 
     /// For sideloaded installs where Open does nothing: copies the chosen files into the plugin.
     func importCopies() {
         copying = true
+        note("Tapped import")
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.data], asCopy: true)
         picker.allowsMultipleSelection = true
         present(picker)
@@ -30,24 +68,42 @@ final class Library: NSObject, ObservableObject, UIDocumentPickerDelegate {
     private func present(_ picker: UIDocumentPickerViewController) {
         var top = anchor?.view.window?.rootViewController ?? anchor
         while let next = top?.presentedViewController { top = next }
-        guard let presenter = top else { message = "Could not show the file picker"; return }
+        guard let presenter = top else {
+            message = "Could not show the file picker"
+            note("No screen to show the picker from")
+            return
+        }
         picker.delegate = self
-        presenter.present(picker, animated: true)
+        lastPicker = picker
+        note("Presenting from \(type(of: presenter)), in window: \(presenter.view.window != nil)")
+        presenter.present(picker, animated: true) { [weak self] in self?.note("Picker appeared") }
     }
 
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        note("Picker returned \(urls.count): \(urls.first?.lastPathComponent ?? "-")")
         if copying { stage(urls); return }
         guard let url = urls.first else { message = "The picker returned nothing"; return }
         onPick?(url)
     }
 
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        note("Picker cancelled")
+    }
+
     func scan(_ url: URL) {
         root?.stopAccessingSecurityScopedResource()
-        _ = url.startAccessingSecurityScopedResource()
+        let scoped = url.startAccessingSecurityScopedResource()
         root = url
+        do {
+            let top = try FileManager.default.contentsOfDirectory(atPath: url.path)
+            note("Access granted: \(scoped), items in folder: \(top.count)")
+        } catch {
+            note("Access granted: \(scoped), read failed: \(error.localizedDescription)")
+        }
         let all = FileManager.default.enumerator(atPath: url.path)?.compactMap { $0 as? String } ?? []
         files = all.filter { $0.lowercased().hasSuffix(".sfz") }.sorted()
         message = "\(url.lastPathComponent): \(files.count) .sfz files"
+        note(message)
     }
 
     /// Keeps every imported file in one flat pool, then rebuilds the subfolders the .sfz text asks for.
@@ -120,9 +176,11 @@ final class Library: NSObject, ObservableObject, UIDocumentPickerDelegate {
             scan(lib)
             if !missing.isEmpty {
                 message += ". Still missing \(missing.count) files, e.g. \(missing.sorted()[0]): import them too"
+                note(message)
             }
         } catch {
             message = "Import failed: \(error.localizedDescription)"
+            note(message)
         }
     }
 }
