@@ -38,7 +38,7 @@ struct ContentView: View {
     @ObservedObject var model: Model
     @StateObject private var store = PatchStore()
     @State private var picking = false
-    @State private var pickingFile = false     // false: the importer picks a folder
+    @State private var pickingFile = false     // false: the picker chooses a folder
     @State private var pending: URL?           // chosen .sfz still waiting for folder access
     @State private var needFolder = false
     @State private var root: URL?
@@ -84,8 +84,8 @@ struct ContentView: View {
                 keyboard(unit)
             }
             .padding(8)
-            .fileImporter(isPresented: $picking, allowedContentTypes: pickingFile ? [.data] : [.folder]) { result in
-                guard case .success(let url) = result else { return }
+            .background(DocumentPicker(isPresented: $picking,
+                                       types: pickingFile ? [.data] : [.folder]) { url in
                 if pickingFile {
                     openFile(url, unit)
                 } else {
@@ -96,7 +96,7 @@ struct ContentView: View {
                     }
                     pending = nil
                 }
-            }
+            })
             .alert("Allow access to the samples", isPresented: $needFolder) {
                 Button("Choose folder") { pickingFile = false; picking = true }
                 Button("Cancel", role: .cancel) { pending = nil }
@@ -211,6 +211,43 @@ struct ContentView: View {
         root = url
         let all = FileManager.default.enumerator(atPath: url.path)?.compactMap { $0 as? String } ?? []
         files = all.filter { $0.lowercased().hasSuffix(".sfz") }.sorted()
+    }
+}
+
+/// Presents the UIKit document picker from a view controller inside the plugin's own view.
+private struct DocumentPicker: UIViewControllerRepresentable {
+    @Binding var isPresented: Bool
+    let types: [UTType]
+    let onPick: (URL) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeUIViewController(context: Context) -> UIViewController { UIViewController() }
+
+    func updateUIViewController(_ host: UIViewController, context: Context) {
+        context.coordinator.parent = self
+        guard isPresented, host.presentedViewController == nil else { return }
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types)
+        picker.delegate = context.coordinator
+        DispatchQueue.main.async {
+            if host.presentedViewController == nil { host.present(picker, animated: true) }
+        }
+    }
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        var parent: DocumentPicker
+        init(_ parent: DocumentPicker) { self.parent = parent }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            parent.isPresented = false
+            guard let url = urls.first else { return }
+            let pick = parent.onPick
+            // Wait for the picker to close so a follow-up alert can appear.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { pick(url) }
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            parent.isPresented = false
+        }
     }
 }
 
