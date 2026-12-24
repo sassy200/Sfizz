@@ -146,24 +146,19 @@ final class Library: NSObject, ObservableObject, UIDocumentPickerDelegate {
 
             let pattern = try NSRegularExpression(
                 pattern: "(default_path|sample)=(.+?)(?=\\s+[A-Za-z0-9_]+=|\\s*<|\\s*$)|#include\\s+\"([^\"]+)\"")
-            var texts: [String] = []
-            var sharedPrefix = ""
-            for name in names where ["sfz", "sfzh", "inc"].contains((name as NSString).pathExtension.lowercased()) {
-                if name.lowercased().hasSuffix(".sfz") { place(name) }
-                guard let data = try? Data(contentsOf: pool.appendingPathComponent(name)) else { continue }
-                let text = String(decoding: data, as: UTF8.self)
-                texts.append(text)
-                if let r = text.range(of: "default_path=[^\r\n<]+", options: .regularExpression) {
-                    sharedPrefix = text[r].dropFirst("default_path=".count).trimmingCharacters(in: .whitespaces)
-                }
-            }
-            for text in texts {
-                var prefix = sharedPrefix
-                for raw in text.split(whereSeparator: \.isNewline) {
+            var prefix = ""   // default_path of the instrument being read, never shared between instruments
+
+            func read(_ name: String, _ depth: Int) {
+                guard depth < 5, let data = try? Data(contentsOf: pool.appendingPathComponent(name)) else { return }
+                for raw in String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline) {
                     let line = String(raw).components(separatedBy: "//")[0] as NSString
                     for m in pattern.matches(in: line as String, range: NSRange(location: 0, length: line.length)) {
                         if m.range(at: 3).location != NSNotFound {
-                            place(line.substring(with: m.range(at: 3)))
+                            let path = line.substring(with: m.range(at: 3)).replacingOccurrences(of: "\\", with: "/")
+                            place(path)
+                            if let included = byName[(path as NSString).lastPathComponent.lowercased()] {
+                                read(included, depth + 1)
+                            }
                             continue
                         }
                         let value = line.substring(with: m.range(at: 2))
@@ -176,9 +171,15 @@ final class Library: NSObject, ObservableObject, UIDocumentPickerDelegate {
                 }
             }
 
+            for name in names where name.lowercased().hasSuffix(".sfz") {
+                place(name)
+                prefix = ""
+                read(name, 0)
+            }
+
             scan(lib)
             if !missing.isEmpty {
-                message += ". Still missing \(missing.count) files, e.g. \(missing.sorted()[0]): import them too"
+                message += ". Across all instruments, missing \(missing.count) files, e.g. \(missing.sorted()[0])"
                 note(message)
             }
         } catch {
