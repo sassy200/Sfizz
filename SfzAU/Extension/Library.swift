@@ -25,7 +25,10 @@ final class Library: NSObject, ObservableObject, UIDocumentPickerDelegate {
 
     func diagnose() {
         let onScreen = lastPicker?.view.window != nil
-        report = (["Diagnostics 1, iOS \(UIDevice.current.systemVersion)",
+        var memory = [CChar](repeating: 0, count: 512)
+        sfzauMemoryReport(&memory, Int32(memory.count))
+        report = (["Diagnostics 2, iOS \(UIDevice.current.systemVersion)",
+                   String(cString: memory),
                    "Plugin ID: \(Bundle.main.bundleIdentifier ?? "unknown")",
                    signing(),
                    "Picker still on screen: \(onScreen ? "yes" : "no")"] + events).joined(separator: "\n")

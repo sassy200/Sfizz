@@ -32,6 +32,7 @@ final class SfizzAudioUnit: SfizzKernelAU {
         loader.async { [weak self] in
             guard let self = self else { return }
             let ok = self.loadSFZ(file)
+            sfzauTrimMemory()
             DispatchQueue.main.async {
                 guard number == self.loadCount else { return }   // a newer load is queued
                 self.isLoading = false
