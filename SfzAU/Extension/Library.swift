@@ -9,12 +9,63 @@ final class Library: NSObject, ObservableObject, UIDocumentPickerDelegate {
     @Published private(set) var files: [String] = []
     @Published var message = ""
     @Published private(set) var report = ""
+    @Published private(set) var instrument = ""
     var pending: URL?              // chosen .sfz still waiting for folder access
     weak var anchor: UIViewController?
     private var onPick: ((URL) -> Void)?
     private var copying = false
+    private var picturing = false
     private weak var lastPicker: UIViewController?
     private var events = UserDefaults.standard.stringArray(forKey: "diag") ?? []
+
+    override init() {
+        super.init()
+        let saved = UserDefaults.standard.string(forKey: "instrument") ?? ""
+        if instruments().contains(saved) { select(saved) }
+    }
+
+    private static var shelf: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Instruments")
+    }
+
+    static func artwork(_ name: String) -> UIImage? {
+        UIImage(contentsOfFile: shelf.appendingPathComponent(name).appendingPathComponent("artwork").path)
+    }
+
+    func instruments() -> [String] {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: Library.shelf.path)) ?? []
+        return names.filter { !$0.hasPrefix(".") }.sorted()
+    }
+
+    func create(_ name: String) {
+        let clean = name.replacingOccurrences(of: "/", with: "-").trimmingCharacters(in: CharacterSet(charactersIn: " ."))
+        guard !clean.isEmpty, clean.lowercased() != "pool", clean.lowercased() != "artwork" else {
+            message = "Choose another name"
+            return
+        }
+        do {
+            try FileManager.default.createDirectory(at: Library.shelf.appendingPathComponent(clean),
+                                                    withIntermediateDirectories: true)
+            select(clean)
+        } catch {
+            message = "Could not create: \(error.localizedDescription)"
+        }
+    }
+
+    func select(_ name: String) {
+        instrument = name
+        UserDefaults.standard.set(name, forKey: "instrument")
+        // The sample folder carries the instrument's name, so recents and artwork can tell them apart.
+        let samples = Library.shelf.appendingPathComponent(name).appendingPathComponent(name)
+        if FileManager.default.fileExists(atPath: samples.path) {
+            scan(samples)
+        } else {
+            root?.stopAccessingSecurityScopedResource()
+            root = nil
+            files = []
+            message = "\(name): tap Import files to add its .sfz and samples"
+        }
+    }
 
     private func note(_ text: String) {
         let format = DateFormatter()
@@ -27,7 +78,7 @@ final class Library: NSObject, ObservableObject, UIDocumentPickerDelegate {
         let onScreen = lastPicker?.view.window != nil
         var memory = [CChar](repeating: 0, count: 512)
         sfzauMemoryReport(&memory, Int32(memory.count))
-        report = (["Diagnostics 2, iOS \(UIDevice.current.systemVersion)",
+        report = (["Diagnostics 3, iOS \(UIDevice.current.systemVersion)",
                    String(cString: memory),
                    "Plugin ID: \(Bundle.main.bundleIdentifier ?? "unknown")",
                    signing(),
@@ -54,6 +105,7 @@ final class Library: NSObject, ObservableObject, UIDocumentPickerDelegate {
 
     func pick(_ types: [UTType], then: @escaping (URL) -> Void) {
         copying = false
+        picturing = false
         onPick = then
         note(types.contains(.folder) ? "Tapped open folder" : "Tapped open file")
         present(UIDocumentPickerViewController(forOpeningContentTypes: types))
@@ -61,11 +113,37 @@ final class Library: NSObject, ObservableObject, UIDocumentPickerDelegate {
 
     /// For sideloaded installs where Open does nothing: copies the chosen files into the plugin.
     func importCopies() {
+        guard !instrument.isEmpty else {
+            message = "Create or choose an instrument first (top of this screen)"
+            return
+        }
         copying = true
+        picturing = false
         note("Tapped import")
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.data], asCopy: true)
         picker.allowsMultipleSelection = true
         present(picker)
+    }
+
+    func pickArtwork() {
+        copying = false
+        picturing = true
+        note("Tapped artwork")
+        present(UIDocumentPickerViewController(forOpeningContentTypes: [.image], asCopy: true))
+    }
+
+    private func saveArtwork(_ url: URL) {
+        do {
+            let data = try Data(contentsOf: url)
+            guard UIImage(data: data) != nil else {
+                message = "That picture could not be read"
+                return
+            }
+            try data.write(to: Library.shelf.appendingPathComponent(instrument).appendingPathComponent("artwork"))
+            message = "Artwork saved for \(instrument)"
+        } catch {
+            message = "Artwork failed: \(error.localizedDescription)"
+        }
     }
 
     private func present(_ picker: UIDocumentPickerViewController) {
@@ -86,6 +164,7 @@ final class Library: NSObject, ObservableObject, UIDocumentPickerDelegate {
         note("Picker returned \(urls.count): \(urls.first?.lastPathComponent ?? "-")")
         if copying { stage(urls); return }
         guard let url = urls.first else { message = "The picker returned nothing"; return }
+        if picturing { saveArtwork(url); return }
         onPick?(url)
     }
 
@@ -109,13 +188,13 @@ final class Library: NSObject, ObservableObject, UIDocumentPickerDelegate {
         note(message)
     }
 
-    /// Keeps every imported file in one flat pool, then rebuilds the subfolders the .sfz text asks for.
+    /// Keeps each instrument's imports in its own flat pool, then rebuilds the subfolders its .sfz text asks for.
     /// Samples that share a file name in different subfolders are not supported.
     private func stage(_ urls: [URL]) {
         let fm = FileManager.default
-        let base = fm.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Imported")
+        let base = Library.shelf.appendingPathComponent(instrument)
         let pool = base.appendingPathComponent("pool")
-        let lib = base.appendingPathComponent("library")
+        let lib = base.appendingPathComponent(instrument)
         let home = lib.appendingPathComponent("instrument")   // one level down, so ../ paths stay inside
         do {
             try fm.createDirectory(at: pool, withIntermediateDirectories: true)
@@ -146,7 +225,7 @@ final class Library: NSObject, ObservableObject, UIDocumentPickerDelegate {
 
             let pattern = try NSRegularExpression(
                 pattern: "(default_path|sample)=(.+?)(?=\\s+[A-Za-z0-9_]+=|\\s*<|\\s*$)|#include\\s+\"([^\"]+)\"")
-            var prefix = ""   // default_path of the instrument being read, never shared between instruments
+            var prefix = ""   // default_path of the .sfz being read, never shared between files
 
             func read(_ name: String, _ depth: Int) {
                 guard depth < 5, let data = try? Data(contentsOf: pool.appendingPathComponent(name)) else { return }
@@ -179,7 +258,7 @@ final class Library: NSObject, ObservableObject, UIDocumentPickerDelegate {
 
             scan(lib)
             if !missing.isEmpty {
-                message += ". Across all instruments, missing \(missing.count) files, e.g. \(missing.sorted()[0])"
+                message += ". Missing \(missing.count) files, e.g. \(missing.sorted()[0])"
                 note(message)
             }
         } catch {

@@ -45,6 +45,7 @@ private struct Editor: View {
     @State private var pan = 0.5
     @State private var info = CCInfo()
     @State private var shown = ""
+    @State private var art: UIImage?
     @State private var octave = 4
     @State private var sustain = false
     private let timer = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
@@ -69,9 +70,12 @@ private struct Editor: View {
         .sheet(isPresented: $browsing) {
             VStack {
                 Button("Done") { browsing = false }.padding(.top)
+                InstrumentBar()
                 ContentView(model: model)
             }
         }
+        .onAppear { refresh() }
+        .onChange(of: browsing) { if !$0 { refresh() } }
         .onReceive(timer) { _ in if u.status != shown { refresh() } }
         .onChange(of: sustain) { u.playMIDI(0xB0, data1: 64, data2: $0 ? 127 : 0) }
         .onDisappear { sustain = false }
@@ -132,7 +136,10 @@ private struct Editor: View {
     @ViewBuilder private func page(_ s: CGFloat) -> some View {
         switch panel {
         case .general:
-            EmptyView()
+            if let picture = art {
+                Color.frameBack.at(0, 110, 775, 335, s)
+                Image(uiImage: picture).resizable().scaledToFit().at(0, 110, 775, 335, s)
+            }
         case .info:
             Color.frameBack.at(0, 110, 775, 335, s)
             VStack(alignment: .leading, spacing: 8 * s) {
@@ -204,10 +211,11 @@ private struct Editor: View {
         PatchStore().use(root: root, path: next)
     }
 
-    /// Reads control names and start values from the .sfz text and its includes.
+    /// Reads the picture, control names and start values of the current instrument.
     private func refresh() {
         shown = u.status
         info = CCInfo()
+        art = current().flatMap { Library.artwork($0.1.folder) }
         guard let (root, patch) = current(), patch.path == shown else { return }
         let wanted = shown
         DispatchQueue.global(qos: .utility).async {
