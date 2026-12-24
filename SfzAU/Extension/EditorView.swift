@@ -46,6 +46,7 @@ private struct Editor: View {
     @State private var info = CCInfo()
     @State private var shown = ""
     @State private var art: UIImage?
+    @AppStorage("home3D") private var home3D = true
     @State private var octave = 4
     @State private var sustain = false
     private let timer = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
@@ -136,10 +137,17 @@ private struct Editor: View {
     @ViewBuilder private func page(_ s: CGFloat) -> some View {
         switch panel {
         case .general:
-            if let picture = art {
+            if home3D {
+                SphereView(unit: u, active: !browsing).at(0, 110, 775, 335, s)
+            } else if let picture = art {
                 Color.frameBack.at(0, 110, 775, 335, s)
                 Image(uiImage: picture).resizable().scaledToFit().at(0, 110, 775, 335, s)
             }
+            Button { home3D.toggle() } label: {
+                Text(home3D ? "Show artwork" : "Show 3D").font(.system(size: 12 * s))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color.dark.opacity(0.85)).cornerRadius(6 * s)
+            }.foregroundColor(.white).at(660, 118, 105, 28, s)
         case .info:
             Color.frameBack.at(0, 110, 775, 335, s)
             VStack(alignment: .leading, spacing: 8 * s) {

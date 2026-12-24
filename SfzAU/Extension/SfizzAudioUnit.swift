@@ -1,7 +1,7 @@
 import AudioToolbox
 import Foundation
 
-final class SfizzAudioUnit: SfizzKernelAU {
+final class SfizzAudioUnit: SfizzVisualAU {
     private let loader = DispatchQueue(label: "sfz.loader", qos: .userInitiated)
     private var folderBookmark: Data?
     private var relativePath: String?
