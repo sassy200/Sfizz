@@ -31,20 +31,18 @@ struct EditorView: View {
 
 private enum Panel { case general, info, controls, settings }
 
-private struct CCInfo {
-    var labels: [Int: String] = [:]
-    var values: [Int: Double] = [:]
-}
-
 private struct Editor: View {
     let model: Model
     let u: SfizzAudioUnit
     @State private var panel = Panel.general
     @State private var browsing = false
-    @State private var volume = 100.0 / 127
-    @State private var pan = 0.5
-    @State private var info = CCInfo()
-    @State private var shown = ""
+    @State private var info = SFZText()
+    @State private var shown = -1
+    @State private var readFile = ""
+    @State private var layering = false
+    @State private var listing = false
+    @State private var learning = false
+    @State private var tick = 0
     @State private var art: UIImage?
     @State private var octave = 4
     @State private var sustain = false
@@ -70,13 +68,24 @@ private struct Editor: View {
         .sheet(isPresented: $browsing) {
             VStack {
                 Button("Done") { browsing = false }.padding(.top)
+                if u.targetLayer > 0 { Text("Loading into layer \(u.targetLayer + 1)").font(.caption) }
                 InstrumentBar()
                 ContentView(model: model)
             }
         }
+        .sheet(isPresented: $layering) {
+            LayersView(u: u) { layer in
+                layering = false
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { u.targetLayer = layer; browsing = true }
+            }
+        }
+        .sheet(isPresented: $listing) { SetlistView(u: u) }
         .onAppear { refresh() }
-        .onChange(of: browsing) { if !$0 { refresh() } }
-        .onReceive(timer) { _ in if u.status != shown { refresh() } }
+        .onChange(of: browsing) { if !$0 { u.targetLayer = 0; refresh() } }
+        .onReceive(timer) { _ in
+            tick += 1    // knobs follow MIDI and automation
+            if u.revision != shown { refresh() }
+        }
         .onChange(of: sustain) { u.playMIDI(0xB0, data1: 64, data2: $0 ? 127 : 0) }
         .onDisappear { sustain = false }
     }
@@ -109,17 +118,19 @@ private struct Editor: View {
                 .foregroundColor(u.footprintMB > 240 ? .orange : .white)
         }.at(195, 78, 230, 25, s)
         Menu("Max: \(u.maxVoices)") {
-            ForEach([32, 40, 48, 56, 64] as [Int32], id: \.self) { v in
+            ForEach([32, 64, 96, 128, 192, 256] as [Int32], id: \.self) { v in
                 Button("\(v)") { DispatchQueue.global().async { u.maxVoices = v } }
             }
         }.foregroundColor(.orange).at(430, 78, 110, 25, s)
         Button(sustain ? "Sustain on" : "Sustain") { sustain.toggle() }
             .foregroundColor(sustain ? .orange : .white).at(195, 45, 120, 28, s)
+        Button("Layers") { layering = true }.foregroundColor(.white).at(318, 45, 68, 28, s)
+        Button("Setlist") { listing = true }.foregroundColor(.white).at(390, 45, 68, 28, s)
         Button("Panic") { sustain = false; u.playMIDI(0xB0, data1: 64, data2: 0); u.panic() }
             .foregroundColor(.red).at(460, 45, 80, 28, s)
 
-        Knob(title: "Volume", value: $volume, s: s, light: false) { send(7, $0) }.at(560, 10, 70, 90, s)
-        Knob(title: "Pan", value: $pan, s: s, light: false) { send(10, $0) }.at(635, 10, 70, 90, s)
+        Knob(title: "Volume", value: control(7), s: s, light: false) { _ in }.at(560, 10, 70, 90, s)
+        Knob(title: "Pan", value: control(10), s: s, light: false) { _ in }.at(635, 10, 70, 90, s)
     }
 
     private func tab(_ name: String, _ p: Panel, _ x: CGFloat, _ s: CGFloat) -> some View {
@@ -145,17 +156,25 @@ private struct Editor: View {
             VStack(alignment: .leading, spacing: 8 * s) {
                 Text(u.status)
                 Text("Samples: \(u.sampleCount)")
+                if !u.scaleName.isEmpty { Text("Tuning: \(u.scaleName)") }
+                if !u.problems.isEmpty { Text(u.problems).lineLimit(6) }
                 Text("Labelled controls: \(info.labels.count)")
                 Text("Artwork and layout from sfizz-ui (BSD-2-Clause)")
             }.foregroundColor(.black).at(20, 120, 735, 200, s)
         case .controls:
             Color.frameBack.at(0, 110, 775, 335, s)
             ScrollView {
+                HStack {
+                    Toggle("MIDI Learn", isOn: $learning).toggleStyle(.button)
+                        .onChange(of: learning) { if !$0 { u.learnCC(-1) } }
+                    if learning { Text("Move a knob here, then one on your controller").font(.caption) }
+                    Spacer()
+                    Button("Clear mappings") { u.setMappings([:]) }
+                }.padding(.horizontal).foregroundColor(.black)
                 LazyVGrid(columns: Array(repeating: GridItem(.fixed(80 * s)), count: 9), spacing: 8 * s) {
                     ForEach(info.labels.keys.sorted(), id: \.self) { n in
-                        Knob(title: info.labels[n] ?? "CC \(n)",
-                             value: Binding(get: { info.values[n] ?? 0 }, set: { info.values[n] = $0 }),
-                             s: s, light: true) { send(UInt8(n), $0) }
+                        Knob(title: info.labels[n] ?? "CC \(n)", value: control(n),
+                             s: s, light: true) { _ in if learning { u.learnCC(Int32(n)) } }
                             .frame(width: 70 * s, height: 90 * s)
                     }
                 }.padding(8 * s)
@@ -170,7 +189,7 @@ private struct Editor: View {
                             Button("\(v)") { DispatchQueue.global().async { u.preloadSize = v } }
                         }
                     }
-                    ForEach(u.parameterTree?.allParameters ?? [], id: \.address) { ParamSlider(param: $0) }
+                    ForEach((u.parameterTree?.allParameters ?? []).filter { $0.address < 100 }, id: \.address) { ParamSlider(param: $0) }
                 }.padding().foregroundColor(.black)
             }.at(0, 110, 775, 335, s)
         }
@@ -179,33 +198,40 @@ private struct Editor: View {
     @ViewBuilder private func keys(_ s: CGFloat) -> some View {
         Button { octave = max(0, octave - 1) } label: { Image(systemName: "chevron.left") }
             .foregroundColor(.black).at(0, 445, 35, 70, s)
-        PianoKeyboard(base: octave * 12) { status, note, velocity in
+        PianoKeyboard(base: octave * 12, noteDown: { u.noteDown(Int32($0)) }) { status, note, velocity in
             u.playMIDI(status, data1: note, data2: velocity)
         }.at(35, 445, 705, 70, s)
         Button { octave = min(8, octave + 1) } label: { Image(systemName: "chevron.right") }
             .foregroundColor(.black).at(740, 445, 35, 70, s)
     }
 
-    private func send(_ cc: UInt8, _ value: Double) {
-        guard cc < 128 else { return }
-        u.playMIDI(0xB0, data1: cc, data2: UInt8(value * 127))
+    /// A controller knob. Writing through the parameter lets the host record it and saves it.
+    private func control(_ cc: Int) -> Binding<Double> {
+        Binding(get: {
+            _ = tick
+            let v = u.ccValue(Int32(cc))
+            if v >= 0 { return Double(v) }
+            return info.values[cc] ?? (cc == 7 ? 100.0 / 127 : cc == 10 ? 0.5 : 0)
+        }, set: {
+            u.parameterTree?.parameter(withAddress: AUParameterAddress(100 + cc))?.value = AUValue($0)
+            u.setCCValue(Float($0), cc: Int32(cc))
+            tick += 1
+        })
     }
 
-    private func current() -> (URL, Patch)? {
-        var stale = false
-        guard let patch = PatchStore().patches.first,
-              let root = try? URL(resolvingBookmarkData: patch.bookmark, bookmarkDataIsStale: &stale)
-        else { return nil }
-        return (root, patch)
+    /// The main instrument of this instance, not whatever another instance opened last.
+    private func current() -> (root: URL, path: String)? {
+        guard let file = u.layers[0], let root = file.root else { return nil }
+        return (root, file.path)
     }
 
     private func step(_ delta: Int) {
-        guard let (root, patch) = current() else { browsing = true; return }
+        guard let (root, path) = current() else { browsing = true; return }
         let scoped = root.startAccessingSecurityScopedResource()
         defer { if scoped { root.stopAccessingSecurityScopedResource() } }
         let all = (FileManager.default.enumerator(atPath: root.path)?.compactMap { $0 as? String } ?? [])
             .filter { $0.lowercased().hasSuffix(".sfz") }.sorted()
-        guard let i = all.firstIndex(of: patch.path) else { return }
+        guard let i = all.firstIndex(of: path) else { return }
         let next = all[(i + delta + all.count) % all.count]
         u.load(root: root, path: next)
         PatchStore().use(root: root, path: next)
@@ -213,37 +239,23 @@ private struct Editor: View {
 
     /// Reads the picture, control names and start values of the current instrument.
     private func refresh() {
-        shown = u.status
-        info = CCInfo()
-        art = current().flatMap { Library.artwork($0.1.folder) }
-        guard let (root, patch) = current(), patch.path == shown else { return }
-        let wanted = shown
+        shown = u.revision
+        guard let (root, path) = current() else {
+            art = nil
+            info = SFZText()
+            readFile = ""
+            return
+        }
+        art = Library.artwork(root.lastPathComponent)
+        let main = root.appendingPathComponent(path)
+        guard main.path != readFile else { return }
+        readFile = main.path
+        info = SFZText()
         DispatchQueue.global(qos: .utility).async {
             let scoped = root.startAccessingSecurityScopedResource()
             defer { if scoped { root.stopAccessingSecurityScopedResource() } }
-            let main = root.appendingPathComponent(patch.path)
-            var found = CCInfo()
-            parse(main, base: main.deletingLastPathComponent(), depth: 0, into: &found)
-            DispatchQueue.main.async { if wanted == shown { info = found } }
-        }
-    }
-
-    private func parse(_ file: URL, base: URL, depth: Int, into info: inout CCInfo) {
-        guard depth < 4, let data = try? Data(contentsOf: file) else { return }
-        for raw in String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline) {
-            let line = String(raw).components(separatedBy: "//")[0]
-            if let m = line.firstMatch(of: #/include\s+"([^"]+)"/#) {
-                let path = String(m.1).replacingOccurrences(of: "\\", with: "/")
-                parse(base.appendingPathComponent(path), base: base, depth: depth + 1, into: &info)
-            }
-            for m in line.matches(of: #/label_cc(\d+)=([^<]+?)(?=\s+\w+=|\s*<|\s*$)/#) {
-                if let n = Int(m.1), n < 128 { info.labels[n] = String(m.2) }
-            }
-            for m in line.matches(of: #/set_(hd)?cc(\d+)=([0-9.]+)/#) {
-                if let n = Int(m.2), let v = Double(m.3) {
-                    info.values[n] = min(1, m.1 == nil ? v / 127 : v)
-                }
-            }
+            let found = SFZText(file: main)
+            DispatchQueue.main.async { if main.path == readFile { info = found } }
         }
     }
 }
@@ -272,10 +284,11 @@ private struct Knob: View {
                 .frame(width: 68 * s, height: 20 * s).background(Color.knobLabel).cornerRadius(4 * s)
         }
         .contentShape(Rectangle())
-        .highPriorityGesture(DragGesture(minimumDistance: 1)
+        .highPriorityGesture(DragGesture(minimumDistance: 0)
             .onChanged { g in
                 let from = start ?? value
                 start = from
+                guard abs(g.translation.height) > 1 else { changed(from); return }
                 value = min(1, max(0, from - Double(g.translation.height / (150 * s))))
                 changed(value)
             }

@@ -24,7 +24,7 @@ targets:
         SWIFT_OBJC_BRIDGING_HEADER: Extension/SfzExtension-Bridging-Header.h
         HEADER_SEARCH_PATHS: $(SRCROOT)/sfizz/src
         CLANG_CXX_LANGUAGE_STANDARD: c++17
-        OTHER_LDFLAGS: $(SRCROOT)/libsfizz_all.a -lc++
+        OTHER_LDFLAGS: $(SRCROOT)/libsfizz_all.a -lc++ -lz
     dependencies:
       - sdk: AudioToolbox.framework
       - sdk: AVFoundation.framework

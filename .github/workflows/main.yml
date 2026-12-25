@@ -23,6 +23,8 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5
           cmake --build build --target sfizz_static -j 3
           libtool -static -o libsfizz_all.a $(find build -name '*.a')
+      - name: Engine tests
+        run: tests/run.sh
       - name: Build app (unsigned)
         run: |
           xcodegen generate

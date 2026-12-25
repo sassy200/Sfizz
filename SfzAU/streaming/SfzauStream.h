@@ -194,6 +194,7 @@ public:
         for (int i = 0; i < kSlots; ++i) {
             int64_t expected = -1;
             if (slots_[i].compare_exchange_strong(expected, 0)) {
+                loopLo_[i].store(-1);
                 users_.fetch_add(1);
                 return i;
             }
@@ -209,20 +210,37 @@ public:
         users_.fetch_sub(1);
     }
 
-    void setPosition(int slot, int64_t frame) noexcept
+    /// `loopLo` is the earliest frame a looping voice reads (loop start less
+    /// the crossfade), or -1 for a voice that does not loop.
+    void setPosition(int slot, int64_t frame, int64_t loopLo = -1, int64_t loopEnd = -1,
+        int64_t fadeBack = 0) noexcept
     {
-        if (slot >= 0)
-            slots_[slot].store(std::max<int64_t>(0, frame));
+        if (slot < 0)
+            return;
+        slots_[slot].store(std::max<int64_t>(0, frame));
+        loopEnd_[slot].store(loopEnd);
+        fadeBack_[slot].store(fadeBack);
+        loopLo_[slot].store(loopLo >= 0 && loopEnd >= loopLo ? loopLo : -1);
     }
 
     /// The frames readable without a gap from `position`. Call only while holding a slot.
-    View view(int64_t position) const noexcept
+    View view(int64_t position, int64_t loopLo = -1, int64_t loopEnd = -1,
+        int64_t fadeBack = 0) const noexcept
     {
         View v;
         const float* base = base_.load();
         const size_t first = static_cast<size_t>(std::max<int64_t>(0, position)) / kChunkFrames;
         if (!base || first >= chunks_)
             return v;
+        if (loopLo >= 0 && loopEnd >= loopLo && loopReady(first, loopLo, loopEnd)
+            && fadeReady(position, loopLo, fadeBack)) {
+            // The loop seam and everything just ahead are resident: publish
+            // the whole sample so that the voice can wrap around.
+            v.frames = layout_.frames;
+            for (int ch = 0; ch < layout_.channels; ++ch)
+                v.channels[ch] = base + ch * stride_ + kChunkFrames;
+            return v;
+        }
         size_t c = first;
         while (c < chunks_ && ready_[c].load())
             ++c;
@@ -237,6 +255,43 @@ public:
 private:
     friend class Hub;
 
+    /// The chunk `k` chunks ahead of `at`, wrapping around the loop.
+    static size_t ahead(size_t at, int k, size_t loopFirst, size_t loopLast) noexcept
+    {
+        const size_t c = at + k;
+        if (at > loopLast || c <= loopLast)
+            return c;
+        return loopFirst + (c - loopLast - 1) % (loopLast - loopFirst + 1);
+    }
+
+    /// A crossfade also reads `fadeBack` frames (one loop length) behind.
+    bool fadeReady(int64_t position, int64_t loopLo, int64_t fadeBack) const noexcept
+    {
+        if (fadeBack <= 0)
+            return true;
+        for (int k = 0; k <= 1; ++k) {
+            const int64_t at = position - fadeBack + k * static_cast<int64_t>(kChunkFrames);
+            if (at >= loopLo && at >= 0 && static_cast<size_t>(at) / kChunkFrames < chunks_
+                && !ready_[static_cast<size_t>(at) / kChunkFrames].load())
+                return false;
+        }
+        return true;
+    }
+
+    bool loopReady(size_t at, int64_t loopLo, int64_t loopEnd) const noexcept
+    {
+        const size_t lo = static_cast<size_t>(loopLo) / kChunkFrames;
+        const size_t hi = static_cast<size_t>(loopEnd) / kChunkFrames;
+        if (hi >= chunks_)
+            return false;
+        for (int k = 0; k <= 2; ++k) {
+            const size_t c = ahead(at, k, lo, hi);
+            if (c < chunks_ && !ready_[c].load())
+                return false;
+        }
+        return ready_[lo].load() && (lo + 1 > hi || ready_[lo + 1].load());
+    }
+
     Stream(const std::string& path, const Layout& layout, size_t head)
         : path_(path), layout_(layout)
         , chunks_(static_cast<size_t>((layout.frames + kChunkFrames - 1) / kChunkFrames))
@@ -247,8 +302,12 @@ private:
     {
         for (size_t c = 0; c < chunks_; ++c)
             ready_[c].store(false);
-        for (auto& s : slots_)
-            s.store(-1);
+        for (int i = 0; i < kSlots; ++i) {
+            slots_[i].store(-1);
+            loopLo_[i].store(-1);
+            loopEnd_[i].store(-1);
+            fadeBack_[i].store(0);
+        }
     }
 
     // Everything below runs with the hub's mutex held.
@@ -304,14 +363,17 @@ private:
         float* p = base_.load();
         if (!p || std::chrono::duration_cast<std::chrono::milliseconds>(now - lastUsed_).count() < kIdleMs)
             return;
-        // A voice adds itself to users_ before it reads base_, so hide the
-        // buffer first and only free it if still nobody is there.
+        // A voice adds itself to users_ before it reads base_: hide the buffer,
+        // then free it only if nobody arrived in between.
         base_.store(nullptr);
-        const bool taken = users_.load() != 0;
-        base_.store(p);
-        if (!taken) {
-            unmap();
+        if (users_.load() != 0) {
+            base_.store(p);
+            return;
         }
+        for (size_t c = 0; c < chunks_; ++c)
+            ready_[c].store(false);
+        munmap(p, mapBytes());
+        closeSource();
     }
 
     /// Mark the chunks the voices need and give the others back.
@@ -326,8 +388,8 @@ private:
         const size_t headChunks = head_.load() / kChunkFrames + 2;
         for (size_t c = 0; c < headChunks; ++c)
             want(c, 2);
-        for (auto& slot : slots_) {
-            const int64_t pos = slot.load();
+        for (int i = 0; i < kSlots; ++i) {
+            const int64_t pos = slots_[i].load();
             if (pos < 0)
                 continue;
             const size_t at = static_cast<size_t>(pos) / kChunkFrames;
@@ -335,6 +397,22 @@ private:
                 want(at - 1, 1);
             for (int k = 0; k <= kAheadChunks; ++k)
                 want(at + k, k + 1);
+            const int64_t loopLo = loopLo_[i].load();
+            const int64_t loopEnd = loopEnd_[i].load();
+            if (loopLo < 0 || loopEnd < loopLo)
+                continue;
+            const size_t lo = static_cast<size_t>(loopLo) / kChunkFrames;
+            const size_t hi = static_cast<size_t>(loopEnd) / kChunkFrames;
+            want(lo, 2);
+            want(lo + 1, 2);
+            for (int k = 0; k <= kAheadChunks; ++k)
+                want(ahead(at, k, lo, hi), k + 1);
+            const int64_t fadeBack = fadeBack_[i].load();
+            for (int k = 0; fadeBack > 0 && k <= kAheadChunks; ++k) {
+                const int64_t from = pos - fadeBack + k * static_cast<int64_t>(kChunkFrames);
+                if (from >= loopLo)
+                    want(static_cast<size_t>(from) / kChunkFrames, k + 1);
+            }
         }
         float* base = base_.load();
         for (size_t c = 0; c < chunks_; ++c) {
@@ -421,6 +499,9 @@ private:
     std::atomic<size_t> head_;
     std::atomic<float*> base_ { nullptr };
     std::atomic<int64_t> slots_[kSlots];
+    std::atomic<int64_t> loopLo_[kSlots];
+    std::atomic<int64_t> loopEnd_[kSlots];
+    std::atomic<int64_t> fadeBack_[kSlots];
     std::atomic<int> users_ { 0 };
     std::chrono::steady_clock::time_point lastUsed_ {};
     int fd_ { -1 };

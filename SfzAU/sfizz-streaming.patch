@@ -1,3 +1,17 @@
+diff --git a/src/sfizz.h b/src/sfizz.h
+index 233b52fa..ded0cd41 100644
+--- a/src/sfizz.h
++++ b/src/sfizz.h
+@@ -1104,6 +1104,9 @@ SFIZZ_EXPORTED_API void sfizz_disable_freewheeling(sfizz_synth_t* synth);
+  */
+ SFIZZ_EXPORTED_API char* sfizz_get_unknown_opcodes(sfizz_synth_t* synth);
+ 
++/** SfzAU: detune the voices of one note, for per-note pitch bend (MPE). */
++SFIZZ_EXPORTED_API void sfizz_set_note_tune(sfizz_synth_t* synth, int note, float cents);
++
+ /**
+  * @brief Check if the SFZ should be reloaded.
+  *
 diff --git a/src/sfizz/Config.h b/src/sfizz/Config.h
 index 80c17ac6..a8dad865 100644
 --- a/src/sfizz/Config.h
@@ -68,7 +82,7 @@ index 587f6171..530b4405 100644
  
      // Files may have been queued by `getFilePromise` without the dispatching
 diff --git a/src/sfizz/FilePool.h b/src/sfizz/FilePool.h
-index d206a31c..102a074b 100644
+index d206a31c..359873ac 100644
 --- a/src/sfizz/FilePool.h
 +++ b/src/sfizz/FilePool.h
 @@ -25,6 +25,7 @@
@@ -84,11 +98,11 @@ index d206a31c..102a074b 100644
  
      }
 -    AudioSpan<const float> getData()
-+    AudioSpan<const float> getData(int64_t position = 0)
++    AudioSpan<const float> getData(int64_t position = 0, int64_t loopLo = -1, int64_t loopEnd = -1, int64_t fadeBack = 0)
      {
          ASSERT(readerCount > 0);
 +        if (stream && !fullyLoaded) {
-+            const auto view = stream->view(position);
++            const auto view = stream->view(position, loopLo, loopEnd, fadeBack);
 +            if (view.frames > preloadedData.getNumFrames()) {
 +                std::array<const float*, config::maxChannels> ptrs {};
 +                const size_t channels = preloadedData.getNumChannels();
@@ -150,14 +164,14 @@ index d206a31c..102a074b 100644
 +            slot = data->stream->acquire();
 +    }
 +    /** @brief The sample data readable from `position`, which also tells the disk reader where this voice is */
-+    AudioSpan<const float> getData(int64_t position)
++    AudioSpan<const float> getData(int64_t position, int64_t loopLo = -1, int64_t loopEnd = -1, int64_t fadeBack = 0)
 +    {
 +        if (data->stream && !data->fullyLoaded) {
 +            if (slot < 0)
 +                return AudioSpan<const float>(data->preloadedData);
-+            data->stream->setPosition(slot, position);
++            data->stream->setPosition(slot, position, loopLo, loopEnd, fadeBack);
 +        }
-+        return data->getData(position);
++        return data->getData(position, loopLo, loopEnd, fadeBack);
      }
      void reset()
      {
@@ -191,8 +205,21 @@ index d206a31c..102a074b 100644
      /**
       * @brief Load a file and return its information. The file pool will store this
       * data for future requests so use this function responsibly.
+diff --git a/src/sfizz/MidiState.h b/src/sfizz/MidiState.h
+index 7d71b83e..7c058965 100644
+--- a/src/sfizz/MidiState.h
++++ b/src/sfizz/MidiState.h
+@@ -22,6 +22,8 @@ namespace sfz
+ class MidiState
+ {
+ public:
++    float noteTune[128] {}; // SfzAU: cents, for MPE
++
+     MidiState();
+ 
+     /**
 diff --git a/src/sfizz/Synth.cpp b/src/sfizz/Synth.cpp
-index 2d891285..693c3fcf 100644
+index 2d891285..58382235 100644
 --- a/src/sfizz/Synth.cpp
 +++ b/src/sfizz/Synth.cpp
 @@ -43,6 +43,7 @@
@@ -216,21 +243,22 @@ index 2d891285..693c3fcf 100644
      size_t currentRegionCount = layers_.size();
  
      absl::flat_hash_map<sfz::FileId, int64_t> filesToLoad;
-+    // Looped or counted samples jump backwards, so they are not streamed
++    // Counted samples jump backwards, so they are not streamed
 +    absl::flat_hash_set<sfz::FileId> notStreamable;
  
      auto removeCurrentRegion = [this, &currentRegionIndex, &currentRegionCount]() {
          Layer* layer = layers_[currentRegionIndex].get();
-@@ -940,6 +943,8 @@ void Synth::Impl::finalizeSfzLoad()
+@@ -940,6 +943,9 @@ void Synth::Impl::finalizeSfzLoad()
  
              auto& toLoad = filesToLoad[*region.sampleId];
              toLoad = max(toLoad, maxOffset);
-+            if (region.shouldLoop() || region.sampleCount)
++            // Counted samples restart from anywhere, so they are not streamed
++            if (region.sampleCount)
 +                notStreamable.insert(*region.sampleId);
          }
          else if (!region.isGenerator()) {
              if (!wavePool.createFileWave(filePool, std::string(region.sampleId->filename()))) {
-@@ -1033,6 +1038,9 @@ void Synth::Impl::finalizeSfzLoad()
+@@ -1033,6 +1039,9 @@ void Synth::Impl::finalizeSfzLoad()
  
      filePool.forgetReadFileInformation();
  
@@ -240,16 +268,97 @@ index 2d891285..693c3fcf 100644
      // Remove preloaded data with no linked regions
      if (reloading)
          filePool.removeUnusedPreloadedData();
+@@ -1257,6 +1266,12 @@ void Synth::setSampleRate(float sampleRate) noexcept
+     }
+ }
+ 
++void Synth::setNoteTune(int note, float cents) noexcept
++{
++    if (note >= 0 && note < 128)
++        impl_->resources_.getMidiState().noteTune[note] = cents;
++}
++
+ void Synth::renderBlock(AudioSpan<float> buffer) noexcept
+ {
+     Impl& impl = *impl_;
+diff --git a/src/sfizz/Synth.h b/src/sfizz/Synth.h
+index 13385812..7e3ac69a 100644
+--- a/src/sfizz/Synth.h
++++ b/src/sfizz/Synth.h
+@@ -667,6 +667,8 @@ public:
+      * stereo buffer.
+      */
+     void renderBlock(AudioSpan<float> buffer) noexcept;
++    /** SfzAU: per-note detune in cents. Call from the audio thread. */
++    void setNoteTune(int note, float cents) noexcept;
+ 
+     /**
+      * @brief Get the number of active voices
 diff --git a/src/sfizz/Voice.cpp b/src/sfizz/Voice.cpp
-index c0846815..ebda6878 100644
+index c0846815..5ea896bf 100644
 --- a/src/sfizz/Voice.cpp
 +++ b/src/sfizz/Voice.cpp
-@@ -1487,7 +1487,7 @@ void Voice::Impl::fillWithData(AudioSpan<float> buffer, int oversampling) noexce
+@@ -1347,6 +1347,8 @@ void Voice::Impl::computePositions(absl::Span<float> jumps, absl::Span<int> indi
+     // Cap per-sample jumps, so positions stay within the exact integers of float32
+     static constexpr float maxJump = static_cast<float>(maxInterpolationJump);
+     float baseRatio = pitchRatio_ * speedRatio_ / static_cast<float>(oversampling);
++    if (triggerEvent_.number >= 0 && triggerEvent_.number < 128)
++        baseRatio *= centsFactor(resources_.getMidiState().noteTune[triggerEvent_.number]);
+     if (!std::isfinite(baseRatio) || baseRatio < 0.0f)
+         baseRatio = 0.0f;
+ 
+@@ -1487,7 +1489,15 @@ void Voice::Impl::fillWithData(AudioSpan<float> buffer, int oversampling) noexce
          return;
      }
  
 -    auto source = currentPromise_->getData();
-+    auto source = currentPromise_.getData(static_cast<int64_t>(sourcePosition_));
++    // The loop moves with its CCs, and the disk reader needs to know where it is
++    updateLoopInformation();
++    const auto loop = this->loop_;
++    const bool loopActive = loop.size > 0 && (region_->loopMode == LoopMode::loop_continuous
++        || (region_->loopMode == LoopMode::loop_sustain && !released()));
++    auto source = currentPromise_.getData(static_cast<int64_t>(sourcePosition_),
++        loopActive ? int64_t { loop.start } - loop.xfSize : -1,
++        loopActive ? int64_t { loop.end } : -1,
++        loopActive && loop.xfSize > 0 ? int64_t { loop.size } : 0);
      if (source.getNumFrames() == 0) {
          resources_.getLogger().log(LogMessage::Warning, "Empty source in promise");
          return;
+@@ -1509,10 +1519,6 @@ void Voice::Impl::fillWithData(AudioSpan<float> buffer, int oversampling) noexce
+     const bool firstFill = firstFill_;
+     firstFill_ = false;
+ 
+-    // Update loop characteristics with the current CC state
+-    updateLoopInformation();
+-    const auto loop = this->loop_;
+-
+     const InterpolatorModel model = interpolatorForQuality(getCurrentSampleQuality());
+     const InterpolatorSupport support = interpolatorSupport(model);
+ 
+@@ -2037,7 +2043,9 @@ void Voice::Impl::fillWithGenerator(AudioSpan<float> buffer) noexcept
+         pitchEnvelope(pitch);
+ 
+         const float keycenterFrequency = midiNoteFrequency(pitchKeycenter_);
+-        const float baseRatio = pitchRatio_ * keycenterFrequency;
++        float baseRatio = pitchRatio_ * keycenterFrequency;
++            if (triggerEvent_.number >= 0 && triggerEvent_.number < 128)
++                baseRatio *= centsFactor(resources_.getMidiState().noteTune[triggerEvent_.number]);
+ 
+         for (size_t i = 0; i < numFrames; ++i)
+             (*frequencies)[i] = baseRatio * centsFactor(pitch[i]);
+diff --git a/src/sfizz/sfizz_wrapper.cpp b/src/sfizz/sfizz_wrapper.cpp
+index d5b66beb..9a2ac43d 100644
+--- a/src/sfizz/sfizz_wrapper.cpp
++++ b/src/sfizz/sfizz_wrapper.cpp
+@@ -263,6 +263,11 @@ void sfizz_send_playback_state(sfizz_synth_t* synth, int delay, int playback_sta
+     synth->synth.playbackState(delay, playback_state);
+ }
+ 
++void sfizz_set_note_tune(sfizz_synth_t* synth, int note, float cents)
++{
++    synth->synth.setNoteTune(note, cents);
++}
++
+ void sfizz_render_block(sfizz_synth_t* synth, float** channels, int num_channels, int num_frames)
+ {
+     sfz::AudioSpan<float> channelSpan { channels, static_cast<size_t>(num_channels), 0, static_cast<size_t>(num_frames) };

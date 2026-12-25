@@ -43,6 +43,9 @@ struct ContentView: View {
     @State private var showKeys = false
     @State private var octave = 4
     @State private var sustain = false
+    @State private var search = ""
+    @State private var mpe = false
+    @State private var bend: Int32 = 48
 
     var body: some View {
         if let unit = model.unit {
@@ -53,6 +56,8 @@ struct ContentView: View {
                         Button("Open library folder…") { chooseFolder(unit) }
                         Button("Open .sfz file…") { library.pick([.data]) { openFile($0, unit) } }
                         Button("Import files (copy)…") { library.importCopies() }
+                        Button("Import ZIP (keeps folders)…") { library.importZip() }
+                        Button("Import folder (copy)…") { library.importFolder() }
                         Text("If Open does nothing, use Import: select the .sfz and its samples together.")
                             .font(.caption).foregroundColor(.secondary)
                         Button("Diagnostics") { library.diagnose() }
@@ -60,14 +65,19 @@ struct ContentView: View {
                             Text(library.report).font(.caption2.monospaced()).textSelection(.enabled)
                         }
                         if !library.message.isEmpty { Text(library.message).font(.caption) }
-                        ForEach(library.files, id: \.self) { file in
+                        if !unit.problems.isEmpty {
+                            Text(unit.problems).font(.caption).foregroundColor(.orange).textSelection(.enabled)
+                        }
+                        if library.files.count > 5 { TextField("Search", text: $search) }
+                        ForEach(library.files.filter { search.isEmpty || $0.localizedCaseInsensitiveContains(search) },
+                                id: \.self) { file in
                             Button(file) {
                                 if let r = library.root { load(r, file, unit) }
                             }
                         }
                     }
                     Section("Recent and favorites") {
-                        ForEach(store.sorted) { patch in
+                        ForEach(store.sorted.filter { search.isEmpty || $0.id.localizedCaseInsensitiveContains(search) }) { patch in
                             HStack {
                                 Button { store.toggle(patch) } label: {
                                     Image(systemName: patch.favorite ? "star.fill" : "star")
@@ -76,7 +86,8 @@ struct ContentView: View {
                             }.buttonStyle(.borderless)
                         }
                         .onDelete { rows in
-                            let ids = rows.map { store.sorted[$0].id }
+                            let shown = store.sorted.filter { search.isEmpty || $0.id.localizedCaseInsensitiveContains(search) }
+                            let ids = rows.map { shown[$0].id }
                             store.patches.removeAll { ids.contains($0.id) }
                         }
                     }
@@ -114,7 +125,25 @@ struct ContentView: View {
     }
 
     @ViewBuilder private func controls(_ u: SfizzAudioUnit) -> some View {
-        ForEach(u.parameterTree?.allParameters ?? [], id: \.address) { ParamSlider(param: $0) }
+        ForEach((u.parameterTree?.allParameters ?? []).filter { $0.address < 100 }, id: \.address) { ParamSlider(param: $0) }
+        Toggle("MPE", isOn: $mpe)
+            .onAppear { mpe = u.mpe; bend = u.bendRange }
+            .onChange(of: mpe) { u.mpe = $0 }
+        if mpe {
+            Stepper("Per-note bend: \(bend) semitones", value: $bend, in: 1...96)
+                .onChange(of: bend) { u.bendRange = $0 }
+        }
+        Button("Load Scala tuning (.scl)…") {
+            library.pick([.data]) { url in
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                let text = (try? String(contentsOf: url, encoding: .utf8))
+                    ?? (try? String(contentsOf: url, encoding: .isoLatin1)) ?? ""
+                let ok = !text.isEmpty && u.loadScale(name: url.lastPathComponent, text: text)
+                library.message = ok ? "Tuning: \(url.lastPathComponent)" : "That tuning could not be read"
+            }
+        }
+        Button("Equal temperament") { _ = u.loadScale(name: "", text: ""); library.message = "Equal temperament" }
         Picker("Preload frames", selection: $preload) {
             ForEach([4096, 8192, 16384, 32768, 65536] as [UInt32], id: \.self) { Text("\($0)").tag($0) }
         }
@@ -122,7 +151,7 @@ struct ContentView: View {
         .onChange(of: preload) { v in
             if v != u.preloadSize { DispatchQueue.global().async { u.preloadSize = v } }
         }
-        Stepper("Max polyphony: \(voices)", value: $voices, in: 32...64, step: 8)
+        Stepper("Max polyphony: \(voices)", value: $voices, in: 16...256, step: 16)
             .onChange(of: voices) { v in
                 if v != u.maxVoices { DispatchQueue.global().async { u.maxVoices = v } }
             }
@@ -139,7 +168,7 @@ struct ContentView: View {
                 }
             }
             if showKeys {
-                PianoKeyboard(base: octave * 12) { status, note, velocity in
+                PianoKeyboard(base: octave * 12, noteDown: { u.noteDown(Int32($0)) }) { status, note, velocity in
                     u.playMIDI(status, data1: note, data2: velocity)
                 }
                 .frame(height: 140)
@@ -150,7 +179,7 @@ struct ContentView: View {
     }
 
     private func load(_ root: URL, _ path: String, _ unit: SfizzAudioUnit) {
-        unit.load(root: root, path: path)
+        unit.load(root: root, path: path, layer: unit.targetLayer)
         store.use(root: root, path: path)
     }
 
@@ -225,11 +254,13 @@ struct ParamSlider: View {
 
 struct PianoKeyboard: UIViewRepresentable {
     let base: Int
+    let noteDown: (Int) -> Bool
     let send: (UInt8, UInt8, UInt8) -> Void
 
     func makeUIView(context: Context) -> PianoView { PianoView() }
     func updateUIView(_ view: PianoView, context: Context) {
         view.send = send
+        view.noteDown = noteDown
         view.base = base
     }
     static func dismantleUIView(_ view: PianoView, coordinator: ()) { view.releaseAll() }
@@ -239,6 +270,7 @@ struct PianoKeyboard: UIViewRepresentable {
 /// to gesture recognition inside a host. Touch lower on a key to play louder.
 final class PianoView: UIView {
     var send: (UInt8, UInt8, UInt8) -> Void = { _, _, _ in }
+    var noteDown: (Int) -> Bool = { _ in false }
     var base = 48 { didSet { if base != oldValue { setNeedsDisplay() } } }
     private var held: [UITouch: Int] = [:]
     private var lit: Set<Int> = []
@@ -315,7 +347,7 @@ final class PianoView: UIView {
     }
 
     private func poll() {
-        let now = Set((0..<128).filter { sfzauNoteDown(Int32($0)) })
+        let now = Set((0..<128).filter(noteDown))
         if now != lit { lit = now; setNeedsDisplay() }
     }
 

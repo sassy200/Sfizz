@@ -15,6 +15,7 @@ final class Library: NSObject, ObservableObject, UIDocumentPickerDelegate {
     private var onPick: ((URL) -> Void)?
     private var copying = false
     private var picturing = false
+    private var bundling = false      // importing a ZIP or a whole folder
     private weak var lastPicker: UIViewController?
     private var events = UserDefaults.standard.stringArray(forKey: "diag") ?? []
 
@@ -106,6 +107,7 @@ final class Library: NSObject, ObservableObject, UIDocumentPickerDelegate {
     func pick(_ types: [UTType], then: @escaping (URL) -> Void) {
         copying = false
         picturing = false
+        bundling = false
         onPick = then
         note(types.contains(.folder) ? "Tapped open folder" : "Tapped open file")
         present(UIDocumentPickerViewController(forOpeningContentTypes: types))
@@ -119,13 +121,61 @@ final class Library: NSObject, ObservableObject, UIDocumentPickerDelegate {
         }
         copying = true
         picturing = false
+        bundling = false
         note("Tapped import")
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.data], asCopy: true)
         picker.allowsMultipleSelection = true
         present(picker)
     }
 
+    func importZip() { importBundle(.zip, "Tapped import ZIP") }
+    func importFolder() { importBundle(.folder, "Tapped import folder") }
+
+    private func importBundle(_ type: UTType, _ event: String) {
+        guard !instrument.isEmpty else {
+            message = "Create or choose an instrument first (top of this screen)"
+            return
+        }
+        copying = false
+        picturing = false
+        bundling = true
+        note(event)
+        present(UIDocumentPickerViewController(forOpeningContentTypes: [type], asCopy: type == .zip))
+    }
+
+    /// Unpacks into a scratch folder first, so a bad file leaves the instrument as it was.
+    private func unpack(_ url: URL) {
+        let fm = FileManager.default
+        let base = Library.shelf.appendingPathComponent(instrument)
+        let lib = base.appendingPathComponent(instrument)
+        let scratch = base.appendingPathComponent("incoming")
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer {
+            if scoped { url.stopAccessingSecurityScopedResource() }
+            try? fm.removeItem(at: scratch)
+        }
+        do {
+            try? fm.removeItem(at: scratch)
+            if url.pathExtension.lowercased() == "zip" {
+                try fm.createDirectory(at: scratch, withIntermediateDirectories: true)
+                if sfzauUnzip(url.path, scratch.path) <= 0 {
+                    message = "That ZIP could not be read (ZIP64 and passwords are not supported)"
+                    return
+                }
+            } else {
+                try fm.copyItem(at: url, to: scratch)
+            }
+            try? fm.removeItem(at: lib)
+            try fm.moveItem(at: scratch, to: lib)
+            scan(lib)
+        } catch {
+            message = "Import failed: \(error.localizedDescription)"
+            note(message)
+        }
+    }
+
     func pickArtwork() {
+        bundling = false
         copying = false
         picturing = true
         note("Tapped artwork")
@@ -165,6 +215,7 @@ final class Library: NSObject, ObservableObject, UIDocumentPickerDelegate {
         if copying { stage(urls); return }
         guard let url = urls.first else { message = "The picker returned nothing"; return }
         if picturing { saveArtwork(url); return }
+        if bundling { unpack(url); return }
         onPick?(url)
     }
 
